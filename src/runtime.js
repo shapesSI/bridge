@@ -128,7 +128,15 @@ async function runDaemon({ serve = startServer, tunnelFactory = startTunnel, req
     }
     // A fresh per-process secret revokes any old tunnel immediately after restart.
     const token = crypto.randomBytes(32).toString("base64url");
-    server = await serve({ port: 0, token });
+    const plan = require("./chatgpt-relay").createPlanRelay({
+      directory: stateDir(), device: config.device_id, owner: config.owner_user_id,
+      current: () => {
+        const latest = readState("config");
+        return !stopping && latest?.device_token === config.device_token && !latest.paused && !latest.revoked;
+      },
+      claim: (ticket, digest) => request(config.api, "/devices/plan/claim", { ticket, digest }, config.device_token, "POST", 10000),
+    });
+    server = await serve({ port: 0, token, plan });
     awake = awakeFactory({ enabled: config.keep_awake !== false });
     // Staying awake includes a closed laptop lid. Turning keep-awake off puts
     // back whatever Bridge changed earlier.
