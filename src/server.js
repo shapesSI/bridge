@@ -210,7 +210,7 @@ async function sysinfo(readElevation = elevationStatus) {
  * @param {{port:number, token:string}} opts
  * @returns {Promise<import('node:http').Server>}
  */
-function startServer({ port, token, computerControl = createComputerControl(), platform = process.platform, readElevation = elevationStatus,
+function startServer({ port, token, plan, computerControl = createComputerControl(), platform = process.platform, readElevation = elevationStatus,
   messages = createMessages({ platform }),
   requestPermission = (permission) => writeState("permission-request", { permission }) }) {
   // A process's elevation cannot change while it runs, and on Windows each
@@ -283,6 +283,14 @@ function startServer({ port, token, computerControl = createComputerControl(), p
     }
 
     try {
+      if (plan && route === "/chatgpt" && method === "POST") {
+        try {
+          const envelope = await readBody(req, 512000);
+          return sendJson(res, 200, await plan.handle(envelope, res));
+        } catch {
+          return sendJson(res, 403, { error: "Plan request rejected." });
+        }
+      }
       if (route === "/commands/start" && method === "POST") {
         try {
           const body = await readBody(req, 500000);
@@ -599,6 +607,7 @@ function startServer({ port, token, computerControl = createComputerControl(), p
   loadLoginShellAuth().catch(() => {});
   return new Promise((resolve, reject) => {
     server.once("error", reject);
+    if (plan) server.once("close", () => plan.close());
     server.listen(port, "127.0.0.1", () => resolve(server));
   });
 }
