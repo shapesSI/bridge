@@ -24,6 +24,9 @@ const SECRETS = [
   ["The password was changed from Zebra!77 to Kettle#19", "Kettle#19"], ["Passwords:\n- admin: Zebra!77\n- guest: Kettle#19", "Kettle#19"], ["| User | Password |\n|---|---|\n| admin | Zebra77 |", "Zebra77"], ["credentials: admin / Zebra!77", "Zebra!77"],
   ["DB_PASSWORD=abcdefgh", "abcdefgh"], ["export API_KEY='abc def ghij'", "abc def ghij"], ['{"clientSecret": "qwertyuiop"}', "qwertyuiop"], ['{"password":"x\\"y z9"}', "z9"], ["The API key (abc123def456ghi789) works", "abc123def456ghi789"], ["token: abcd-efgh-1234", "efgh"],
   ["Mein Passwort: Fisch-Suppe7", "Fisch-Suppe7"], ["The PIN is 4829.", "4829"], ["Your verification code is 482 913", "482 913"], ["Use device code WXYZ-9876", "WXYZ-9876"],
+  ["Backup codes:\n- a1b2-c3d4\n- e5f6-g7h8\n\nKeep them.", "e5f6"], ["Recovery codes: a1b2-c3d4, kfjw-qplz", "kfjw"], ["**Backup codes**\n```\n1234 5678\n8765 4321\n```", "8765"], ["Your recovery codes:\n1. a1b2c3d4e5\n2. f6g7h8i9j0", "f6g7h8i9j0"],
+  // by the name behind
+  ["I used \"abc123\" as the password", "abc123"], ["I entered 482913 as the verification code", "482913"], ["Log in with dana / abc123", "abc123"],
   ["Seed phrase: apple river stone cloud tiger lemon chair bread ocean light green house", "tiger lemon"],
   // by its own look
   [made("sk-", "proj-", MIXED), MIXED], [made("sk", "-abcdefghijklmnop"), "abcdefghijklmnop"], [made("sk_", "live_", MIXED), MIXED], [made("wh", "sec_", MIXED), MIXED], [made("gh", "p_", MIXED), MIXED], [made("github", "_pat_", MIXED), MIXED], [made("gl", "pat-", MIXED), MIXED],
@@ -33,7 +36,7 @@ const SECRETS = [
   // in a link or a command
   ["https://app.example.com/auth/callback?code=4/0AbCdEf&state=xyz", "4/0AbCdEf"], ["https://example.com/login?token=abcdef123456", "abcdef123456"], ["https://example.com/#access_token=abcdef&x=1", "abcdef"], ["myapp://callback?code=abcdef", "abcdef"],
   ["https://example.com/magic-link/9f8a7b6c5d4e3f2a1b0c", "9f8a7b6c5d4e3f2a1b0c"], ["https://example.com/f.zip?X-Amz-Signature=0123abcd4567&x=1", "0123abcd4567"],
-  ["postgres://admin:s3cr3tpw@db.example.com/app", "s3cr3tpw"], ["postgres://admin:p@ss/w0rd@db.example.com/app", "w0rd"], ["curl -u admin:letmein https://example.com", "letmein"], ["mysql -u root -pZebra!77 shop", "Zebra!77"], ["tool --password letmein99", "letmein99"],
+  ["postgres://admin:s3cr3tpw@db.example.com/app", "s3cr3tpw"], ["postgres://admin:p@ss/w0rd@db.example.com/app", "w0rd"], ["curl -u admin:letmein https://example.com", "letmein"], ["mysql -u root -pZebra!77 shop", "Zebra!77"], ["tool --password letmein99", "letmein99"], ["curl -b \"sid=abcdef123\" http://localhost:3000", "abcdef123"],
   ["Authorization: Bearer abcdefgh12345678", "abcdefgh12345678"], ["curl -H 'Authorization: Basic YWRtaW46cGFzcw=='", "YWRtaW46cGFzcw"], ["Cookie: session=abcd1234; theme=dark", "abcd1234"],
 ];
 
@@ -42,7 +45,7 @@ const ORDINARY = [
   "I moved the API key to an environment variable.", "Set API_KEY=$API_KEY in your shell.", "The API key is wrong.", "The session token expires after 30 days.", "The secret is never logged.", "Secret: stored in the keychain", "password: ********", "I set `API_KEY` to `<your key>`.",
   "const password = req.body.password;", "const token = await getToken();", "apiKey: string;", "this.apiKey = apiKey;", "The private key: ~/.ssh/id_ed25519", "docker run -v $(pwd):/app node", "I used max_tokens=4096.", "The design token is `space-4`.", "sort key: created_at",
   "Commit 0123456789abcdef0123456789abcdef01234567 is on main.", "The task id is 6f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0.", "sha256: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
-  "Write to dana@example.com, Dana knows.", "components/settings/account/notification-preferences-section-header.tsx", "Token.swift:42 and Password.tsx changed", "Installed sk-learn-contrib.", "Status code: 200, error code: 100601", "Fixed the login in 3 files, +120/-8.",
+  "Write to dana@example.com, Dana knows.", "components/settings/account/notification-preferences-section-header.tsx", "Token.swift:42 and Password.tsx changed", "Installed sk-learn-contrib.", "Status code: 200, error code: 100601", "Backup codes:\n- shown once after sign-up\n- stored as a hash", "Verification codes expire after 10 minutes", "I used bcrypt as the password hash", "I used `password_hash` as the password column", "curl -b cookies.txt http://localhost", "Log in with GitHub / Google", "Fixed the login in 3 files, +120/-8.",
   "https://github.com/example/project/pull/92/files#diff-12", "https://example.com/docs/authentication?tab=node&lang=en", "https://docs.example.com/document/d/1a2B3c4D5e6F7g8H9i0J1k2L3m4N/edit",
   "# Title\n\n- one\n- two\n\n```sh\nnpm test\n```\n\n| Key | Default |\n|---|---|\n| `max_tokens` | 4096 |\n", `| a | b |\n|${"-".repeat(80)}|${"-".repeat(70)}|`, "  two  spaces\n\n and lines ",
 ];
@@ -76,7 +79,7 @@ test("an error is one short line, without e-mail addresses too", () => {
 });
 
 test("long and hostile text takes no time", () => {
-  for (const part of ["a", "the password for ", "password \"", "a://b:", "-----BEGIN PRIVATE KEY-----\n", "key_", "/Users/", "password:\n", "seed phrase ", "&token=", "Aa1/", "_", "-", "\\", "| password |\n", "- a: b\n", "login ", "eyJabcdefgh."]) {
+  for (const part of ["a", "the password for ", "password \"", "a://b:", "-----BEGIN PRIVATE KEY-----\n", "key_", "/Users/", "password:\n", "seed phrase ", "&token=", "Aa1/", "_", "-", "\\", "| password |\n", "- a: b\n", "login ", "eyJabcdefgh.", "backup codes a1b2c3 ", "recovery codes:\n- abcd1234\n", "used \"a ", "log in with a/", "curl -b "]) {
     const began = Date.now();
     cleanWords(part.repeat(Math.ceil(65536 / part.length)));
     assert.ok(Date.now() - began < 3000, JSON.stringify(part));
@@ -130,6 +133,7 @@ test("a step's few words are clean, and a command without a description shows it
   assert.deepEqual(news.filter(Boolean).map(([now]) => now), steps.map((step) => step.text));
   assert.equal(commandName("bash -lc \"TOKEN=abc A='b c' node a.js\""), "Running node");
   assert.equal(commandName("git status"), "Running git");
+  assert.equal(commandName("PASSWORD=ab\\ cd psql"), "Running psql");
 });
 
 test("a job's status, answer, session and story are clean; its owner's own feed is not changed", async (t) => {

@@ -140,7 +140,14 @@ function read(directory, agent, id, after) {
     const [, known, from] = /^([0-9a-f-]{36}):(\d{1,12})$/.exec(after || "") || [];
     const goesOn = known === feed && Number(from) >= HEAD && Number(from) <= size;
     const begin = goesOn ? Number(from) : HEAD;
-    let bytes = slice(begin, goesOn ? Math.min(size, begin + MAX_PAGE) : size);
+    let end = goesOn ? Math.min(size, begin + MAX_PAGE) : size;
+    let bytes = slice(begin, end);
+    // One change can be longer than a page: then it goes alone, and whole.
+    while (goesOn && end < size && !bytes.includes(10)) {
+      end = Math.min(size, end + MAX_PAGE);
+      bytes = slice(begin, end);
+      if (bytes.includes(10)) bytes = bytes.subarray(0, bytes.indexOf(10) + 1);
+    }
     bytes = bytes.subarray(0, bytes.lastIndexOf(10) + 1); // A line may be half written.
     const cursor = `${feed}:${begin + bytes.length}`;
     if (!goesOn) return { steps: newest(fold(bytes.toString("utf8"))), cursor, reset: true };
@@ -167,7 +174,7 @@ function read(directory, agent, id, after) {
 function commandName(command) {
   let text = Array.isArray(command) ? command.join(" ") : String(command || "");
   text = text.replace(/^\s*(?:\S*[\\/])?(?:ba|z|da)?sh(?:\.exe)?\s+-\w*c\s+['"]?/i, "");
-  text = text.replace(/^\s*(?:(?:export|env)\s+)?(?:[A-Za-z_]\w*=(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s"';&|])*[\s;&|]+)+/, "");
+  text = text.replace(/^\s*(?:(?:export|env)\s+)?(?:[A-Za-z_]\w*=(?:"(?:[^"\\]|\\.)*"|'[^']*'|\\[\s\S]|[^\s"';&|\\])*[\s;&|]+)+/, "");
   const token = text.trim().split(/\s+/).find((part) => part && !part.includes("=")) || "";
   const name = path.basename(token.replace(/['"`]/g, ""));
   return /^[A-Za-z0-9._+-]{1,40}$/.test(name) ? `Running ${name}` : "Running a command";

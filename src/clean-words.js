@@ -109,6 +109,15 @@ const strong = (value) => {
 const FLAG = /(?<![\w-])(--[\w-]{0,40}(?:password|passwd|pass|pwd|token|secret|api-?key)[ \t]{1,4})("[^"\r\n]{1,300}"|'[^'\r\n]{1,300}'|[^\s"'`-][^\s]{0,300})/gi;
 const SIGNS_IN_WITH = /(?<![\w-])((?:(?:sshpass|redis-cli|(?:docker|podman|npm|registry|oc|az|cf) login|mongo\w{0,8})\b[^\n]{0,160}?[ \t]-(?:p|a)[ \t]{0,2}|(?:mysql|mariadb)\w{0,8}\b[^\n]{0,160}?[ \t]-p)["']?)([^\s"'`-][^\s"'`]{2,300})/g;
 const LOGIN = /(?<![\w-])((?:-u|--user)[ \t]{1,4}["']?[^\s:"'`]{1,100}:)([^\s"'`]{3,300})/g;
+// "used … as the password"
+const BEFORE_NAME = new RegExp(`(?<![\\p{L}\\d_])((?:us(?:e|ed|ing)|enter(?:ed|ing)?|typ(?:e|ed|ing)|cho(?:se|ose|sen)|pick(?:ed)?|set|sent|gave|with|tr(?:y|ied)|put|took|take)[ \\t]{1,4})(${QUOTED}|[^\\s"'\`]{4,200})(?=[ \\t]{1,4}(?:as|for|in as)[ \\t]{1,4}(?:the |its |my |your |their |a |an |our ){0,1}(?:new |old |temporary |[\\w-]{2,20} ){0,2}(?:${PASSWORD}|${KEY}|(?:pass|pin|log-?in|sign-?in|verification|security|confirmation|one-time|2fa|mfa|sms)[ -]?code|pin)(?![\\p{L}\\d]))`, "giu");
+// "Log in with dana / …", "curl -b 'sid=…'"
+const LOG_IN_AS = /(?<![\p{L}\d])((?:log|sign)(?:ged|ging|ned|ning)?[ -]?in (?:with|as|using)[ \t]{1,4}[^\s/]{1,100}[ \t]{0,2}\/[ \t]{0,2})([^\s"'`]{4,300})/giu;
+const SENDS_COOKIE = /(?<![\w-])(curl\b[^\n]{0,400}?[ \t](?:-b|--cookie)[ \t=]{0,2})("[^"\n]{1,4000}"|'[^'\n]{1,4000}'|[^\s"'`]{4,4000})/g;
+// "Backup codes:" and one or more of them behind it, or a line each.
+const A_CODE = "(?<![\\w-])(?:[A-Za-z0-9]{4,12}(?:-[A-Za-z0-9]{4,12}){1,4}|(?=[A-Za-z]{0,11}\\d)[A-Za-z0-9]{6,12}|\\d{4}[ ]\\d{4})";
+const CODES_IN_LINE = `(?:(?:[-*•]|\\d{1,2}[.)])[ \\t]{1,4})?["'\`*]{0,3}${A_CODE}["'\`*]{0,3}(?:[ \\t]{0,4}[,;|]?[ \\t]{0,8}["'\`*]{0,3}${A_CODE}["'\`*]{0,3}){0,19}(?![\\w-])`;
+const CODES = new RegExp(`(?<![\\p{L}\\d])((?:back-?up|recovery|one-time|scratch|emergency|2fa|mfa|two-factor|log-?in|sign-?in|verification|security)[ -]codes?["'\`*_)]{0,4}(?:[^\\n:]{0,60}(?::|(?=\\r?\\n))|[ \\t]{1,4}(?:is|are|was|were)(?=[ \\t]))[*_]{0,2}[ \\t]{0,4}(?:\\r?\\n[ \\t]{0,8}){0,2}(?:\`\`\`[^\\n]{0,20}\\n[ \\t]{0,8})?)(${CODES_IN_LINE}(?:[ \\t,;.]{0,4}(?:\\r?\\n[ \\t]{0,8}){1,2}${CODES_IN_LINE}){0,49})`, "giu");
 // Any other key or token: only when what follows looks like one.
 const MAYBE = /(?<![\p{L}\d_-])([\w-]{0,60}?(?:token|key|pass|cookie|cred(?:ential)?s?|dsn|pin|signature)["'`*_)\]]{0,4}[ \t]{0,4}(?:(?::=|=>|[:=])[ \t]{0,4}\*{0,2}[ \t]{0,4}|(?:is|was|to)[ \t]{1,4}|[ \t]{1,4}\(?))("[^"\r\n]{1,300}"|'[^'\r\n]{1,300}'|`[^`\r\n]{1,300}`|[^\s"'`][^\s]{0,300})/giu;
 const IN_ENVIRONMENT = /(?<![\w-])([A-Z0-9_]{0,60}(?:KEY|TOKEN|SECRET|PASS|PWD|PASSWORD|DSN|CREDENTIALS?|AUTH)=)("[^"\r\n]{1,300}"|'[^'\r\n]{1,300}'|[^\s"'`][^\s]{0,300})/g;
@@ -253,6 +262,10 @@ function cleanWords(value) {
       const value = bare(text), token = /token\W*(?:[:=]|is|was)\W*$/i.test(name) && value.length >= 8 && /[A-Za-z]/.test(value) && /\d/.test(value);
       return random(value) && !/\.[a-z]{2,5}$/.test(value) || token && taken(name, text) && !A_FILE.test(value) && !/^[a-z]+(?:-[a-z]+)?-\d{1,3}$/.test(value) ? name + hide(text) : all;
     })
+    .replace(CODES, (all, name, codes) => (/\d/.test(codes) ? name + codes.replace(new RegExp(A_CODE, "g"), GONE) : all))
+    .replace(BEFORE_NAME, (all, before, text) => (taken("", text, { strict: !/^["']/.test(text) || /^\w+$/.test(bare(text)) }) ? before + hide(text) : all))
+    .replace(LOG_IN_AS, (all, before, text) => (!A_FILE.test(bare(text)) && taken("", text, { strict: true }) ? before + hide(text) : all))
+    .replace(SENDS_COOKIE, (all, before, text) => (text.includes("=") ? before + hide(text) : all))
     .replace(ONE_TIME, `$1${GONE}`)
     .replace(SIX_DIGITS, `$1${GONE}`)
     .replace(CODE_ALONE, known)

@@ -202,6 +202,24 @@ test("a reader gets what is new since its last read, folded, and a fresh start w
   if (process.platform !== "win32") assert.equal(fs.statSync(path.join(dir, "live", `claude-${ID}.jsonl`)).mode & 0o777, 0o600);
 });
 
+test("a change longer than a page arrives whole, and what follows it too", (t) => {
+  const dir = directory(t), writer = record(dir, "claude", ID);
+  writer.put({ id: "a", kind: "command", state: "running", command: "ls" });
+  writer.close();
+  let { cursor } = read(dir, "claude", ID);
+  const lines = Array.from({ length: 400 }, () => `+${"語".repeat(499)}`);
+  writer.put({ id: "b", kind: "edit", state: "done", patch: [{ old: 1, new: 1, lines }] });
+  writer.put({ id: "c", kind: "command", state: "running", command: "npm test" });
+  writer.close();
+  const seen = [];
+  for (let page; (page = read(dir, "claude", ID, cursor)).steps.length; { cursor } = page) {
+    assert.equal(page.reset, false);
+    seen.push(...page.steps);
+  }
+  assert.deepEqual(seen.map((step) => step.id), ["b", "c"]);
+  assert.deepEqual(seen[0].patch[0].lines, lines);
+});
+
 test("a long session keeps its last steps and stays small", (t) => {
   const dir = directory(t), writer = record(dir, "claude", ID), output = "x".repeat(8000);
   let cursor;
