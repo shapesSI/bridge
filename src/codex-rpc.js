@@ -218,7 +218,7 @@ function createSingleCodexRpcSession({ executable, cwd, sandbox = "read-only", o
     const call = calls.get(value.id);
     if (!call) return;
     clearTimeout(call.timer); calls.delete(value.id);
-    if (value.error) call.reject(new Error(`Codex app-server request failed: ${value.error.message || "unknown error"}`));
+    if (value.error) call.reject(Object.assign(new Error(`Codex app-server request failed: ${value.error.message || "unknown error"}`), { rpcCode: value.error.code }));
     else call.resolve(value.result);
   }
   function consume(chunk) {
@@ -252,9 +252,7 @@ function createSingleCodexRpcSession({ executable, cwd, sandbox = "read-only", o
     });
     return closing;
   }
-  async function start(prompt) {
-    if (started) throw new Error("A Codex RPC session can start only one task.");
-    if (closing) throw new Error("A closed Codex RPC session cannot start a task.");
+  function turnInput(prompt) {
     // A personal run's images are the person's attachments, saved by this
     // Bridge in the job folder: Codex reads them by path (localImage).
     const local = prompt && typeof prompt === "object" && !Array.isArray(prompt) ? prompt : null;
@@ -262,9 +260,25 @@ function createSingleCodexRpcSession({ executable, cwd, sandbox = "read-only", o
         || local.localImages.length > 4 || local.localImages.some((file) => typeof file !== "string" || !path.isAbsolute(file)))) {
       throw new Error("A prompt with local images needs text and at most 4 absolute image paths.");
     }
-    const input = local ? [{ type: "text", text: local.text }, ...local.localImages.map((file) => ({ type: "localImage", path: file }))]
-      : Array.isArray(prompt) ? normalizeSessionInput(prompt).map(({ context_key: _key, ...item }) => item) : [{ type: "text", text: prompt }];
-    if (!local && !Array.isArray(prompt) && (typeof prompt !== "string" || !prompt.trim())) throw new Error("A nonempty prompt is required.");
+    if (local) return [{ type: "text", text: local.text }, ...local.localImages.map((file) => ({ type: "localImage", path: file }))];
+    if (Array.isArray(prompt)) return normalizeSessionInput(prompt).map(({ context_key: _key, ...item }) => item);
+    if (typeof prompt !== "string" || !prompt.trim()) throw new Error("A nonempty prompt is required.");
+    return [{ type: "text", text: prompt }];
+  }
+  // Adds a message to the running turn. Rejects when that turn can't take it;
+  // `unsupported` when this Codex never will.
+  async function steer(prompt) {
+    if (phase !== "running" || !turnId || terminal || fatalError || closing || waitingTurn || continuing) throw new Error("No turn is running.");
+    try { await rpc("turn/steer", { threadId, input: turnInput(prompt), expectedTurnId: turnId }); }
+    catch (error) {
+      if (error.rpcCode === -32601 || /unknown variant|method not found/i.test(error.message)) error.unsupported = true;
+      throw error;
+    }
+  }
+  async function start(prompt) {
+    if (started) throw new Error("A Codex RPC session can start only one task.");
+    if (closing) throw new Error("A closed Codex RPC session cannot start a task.");
+    const input = turnInput(prompt);
     started = true;
     enterPhase("initialize");
     child = spawnOwned(executable, launchArgs || ["app-server", "--listen", "stdio://", "-c", "sandbox_workspace_write.writable_roots=[]"],
@@ -369,7 +383,7 @@ function createSingleCodexRpcSession({ executable, cwd, sandbox = "read-only", o
     if (!threadId || !turnId) { await close(); return; }
     await rpc("turn/interrupt", { threadId, turnId });
   }
-  return { start, respond, interrupt, close,
+  return { start, steer, respond, interrupt, close,
     get child() { return child; }, get threadId() { return threadId; }, get turnId() { return turnId; },
     get pendingRequests() { return [...pending.values()]; } };
 }
@@ -400,6 +414,7 @@ function createCodexRpcSession({ startupRetries = 0, onLifecycle = () => {}, ...
         }
       }
     },
+    steer: (...args) => session.steer(...args),
     respond: (...args) => session.respond(...args),
     interrupt: () => { closed = true; return session.interrupt(); },
     close: () => { closed = true; return session.close(); },

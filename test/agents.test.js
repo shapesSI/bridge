@@ -45,7 +45,7 @@ let prompt='';process.stdin.on('data',b=>prompt+=b);process.stdin.on('end',()=>{
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
     }
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
   async function start(options = {}) {
     const job = await startJob({ agent: "claude", prompt: "hello", cwd: dir, ...options });
@@ -133,7 +133,7 @@ test("a stalled readiness probe is bounded and never creates a job", async (t) =
 
 test("Claude Desktop discovery is bounded to version directories and chooses newest first", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shapes-claude-discovery-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   for (const version of ["2.1.9", "2.1.286", "2.1.285", "2.1.284", "credentials"]) {
     fs.mkdirSync(path.join(dir, "Library/Application Support/Claude/claude-code", version, "abc123"), { recursive: true });
   }

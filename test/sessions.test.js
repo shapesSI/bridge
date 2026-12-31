@@ -102,7 +102,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
     for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
-    fs.rmSync(directory, { recursive: true, force: true });
+    fs.rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
   const identity = { session_id: crypto.randomUUID(), scope_id: "backend-actor-room-device-binding" };
   const create = { ...identity, cwd: directory, workspace_write: true, funding: "shapes_credits" };
@@ -357,7 +357,7 @@ test("late HTTP cancel preserves a settled gateway failure or completion and per
     for (let attempt = 0; attempt < 2; attempt++) {
       const cancelled = await f.request("/agents/cancel", { job_id: id });
       assert.equal(cancelled.status, 200);
-      assert.deepEqual(cancelled.body, { job_id: id, state: expected, agent: "codex", cancel_requested: false });
+      assert.deepEqual(cancelled.body, { job_id: id, state: expected, agent: "codex", cancel_requested: false, cleanup_confirmed: true });
     }
     assert.equal(fs.readFileSync(receipt, "utf8"), before);
     assert.equal(fs.existsSync(path.join(f.jobs, id, "cancel")), false);

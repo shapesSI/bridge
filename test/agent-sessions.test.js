@@ -5,6 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const queue = require("../src/session-queue");
 
 const TERMINAL = new Set(["completed", "failed", "cancelled", "timed_out"]);
 const SCOPE_A = "a".repeat(64);
@@ -45,7 +46,7 @@ let prompt='';process.stdin.on('data',b=>prompt+=b);process.stdin.on('end',async
   Object.assign(process.env, env);
   t.after(() => {
     for (const [key, value] of Object.entries(saved)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
   const runs = () => (fs.existsSync(env.FAKE_LOG) ? fs.readFileSync(env.FAKE_LOG, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse) : []);
   return { dir, work, env, runs, codex: require("../src/codex") };
@@ -67,6 +68,10 @@ async function until(predicate) {
   }
   throw new Error("Condition not reached.");
 }
+
+// The answer is there a moment before the session's process has let go of it.
+// Until then nobody can say whether somebody else has the session open.
+const closed = (f, id) => until(() => !queue.host(path.join(f.env.SHAPES_CODEX_JOB_DIR, "sessions"), "claude", id));
 
 test("a Claude Code session starts under its own id and later turns continue that same session", async (t) => {
   const f = claudeFixture(t);
@@ -92,6 +97,7 @@ test("a Claude Code session starts under its own id and later turns continue tha
   assert.equal(second.cwd, first.cwd);
   assert.ok(!second.args.includes("--tools"), "the session's write access carries over");
 
+  await closed(f, id);
   const status = await f.codex.sessionStatus({ agentSessionId: id, sessionScope: SCOPE_A });
   assert.equal(status.state, "idle");
   assert.equal(status.turns, 2);
@@ -118,28 +124,33 @@ test("a Claude Code session starts under its own id and later turns continue tha
   assert.equal(f.runs().length, 2, "no refused operation ran the agent");
 });
 
-test("a session refuses a message while its turn runs or while the person has it open, and Stop ends the turn", async (t) => {
+test("a message waits while the session's turn runs or while the person works in it, and Stop ends the turn", async (t) => {
   const f = claudeFixture(t);
   fs.writeFileSync(f.env.FAKE_HOLD, "");
   const start = await f.codex.startJob({ prompt: "Long task", cwd: f.work, agent: "claude", sessionScope: SCOPE_A });
   const id = start.agent_session_id;
   await until(() => f.runs().length === 1);
-  await assert.rejects(f.codex.sendTurn({ agentSessionId: id, sessionScope: SCOPE_A, prompt: "Another" }),
-    { statusCode: 409, errorType: "session_busy", jobId: start.job_id });
+  const waits = await f.codex.sendTurn({ agentSessionId: id, sessionScope: SCOPE_A, prompt: "Another" });
+  assert.deepEqual([waits.state, waits.delivery, waits.waiting_reason, waits.behind_job_id], ["queued", "waiting", "working", start.job_id]);
   assert.equal((await f.codex.sessionStatus({ agentSessionId: id, sessionScope: SCOPE_A })).state, "running");
 
   const stop = f.codex.stopSession({ agentSessionId: id, sessionScope: SCOPE_A });
   assert.equal(stop.stopped, true);
   assert.equal((await finished(f.codex, start.job_id)).state, "cancelled");
+  assert.deepEqual([(await finished(f.codex, waits.job_id)).state, f.runs().length], ["cancelled", 1]);
   fs.rmSync(f.env.FAKE_HOLD);
 
-  // Working in the person's Claude app: never two writers on one conversation,
-  // and the refusal says what's going on there.
+  // Working in the person's Claude app: never two writers on one conversation.
   fs.writeFileSync(f.env.FAKE_ACTIVE, JSON.stringify([{ sessionId: id.toUpperCase(), kind: "interactive", status: "busy", pid: process.pid }]));
-  await assert.rejects(f.codex.sendTurn({ agentSessionId: id, sessionScope: SCOPE_A, prompt: "Another" }),
-    { statusCode: 409, errorType: "session_open_elsewhere", holderStatus: "busy" });
+  const elsewhere = await f.codex.sendTurn({ agentSessionId: id, sessionScope: SCOPE_A, prompt: "Another" });
+  assert.equal(elsewhere.delivery, "waiting");
+  // The stopped process may need a moment to go; until then it waits for that.
+  await until(() => f.codex.publicStatus(elsewhere.job_id).waiting_reason === "open_elsewhere");
+  await closed(f, id);
   assert.equal((await f.codex.sessionStatus({ agentSessionId: id, sessionScope: SCOPE_A })).open_elsewhere, true);
   assert.equal(f.runs().length, 1);
+  assert.equal(f.codex.stopSession({ agentSessionId: id, sessionScope: SCOPE_A }).stopped, true, "Stop takes back the waiting message");
+  assert.equal(f.codex.publicStatus(elsewhere.job_id).state, "cancelled");
   assert.equal(f.codex.stopSession({ agentSessionId: id, sessionScope: SCOPE_A }).stopped, false, "Stop never reaches a session the person runs");
 });
 
@@ -187,19 +198,43 @@ test("two follow-ups at once to a session open in the Claude app make one copy",
   await finished(f.codex, start.job_id);
   fs.writeFileSync(f.env.FAKE_ACTIVE, JSON.stringify([{ sessionId: id, kind: "interactive", status: "idle", pid: process.pid }]));
   fs.writeFileSync(f.env.FAKE_HOLD, "");
-  const sent = await Promise.allSettled(["One", "Two"].map((prompt) => f.codex.sendTurn({ agentSessionId: id, sessionScope: SCOPE_A, prompt })));
-  const started = sent.filter((result) => result.status === "fulfilled").map((result) => result.value);
-  assert.equal(started.length, 1);
-  assert.equal(sent.find((result) => result.status === "rejected").reason.errorType, "session_busy");
+  const sent = await Promise.all(["One", "Two"].map((prompt) => f.codex.sendTurn({ agentSessionId: id, sessionScope: SCOPE_A, prompt })));
+  assert.equal(sent[0].agent_session_id, sent[1].agent_session_id);
+  assert.equal(sent.filter((receipt) => receipt.delivery === "waiting").length, 1);
   fs.rmSync(f.env.FAKE_HOLD);
-  await finished(f.codex, started[0].job_id);
+  for (const { job_id: job } of sent) assert.equal((await finished(f.codex, job)).state, "completed");
+  assert.equal(f.runs().filter((run) => run.args.includes("--fork-session")).length, 1);
+});
+
+test("a message that still waits when the one before it moved to a copy names that copy", async (t) => {
+  const f = claudeFixture(t);
+  fs.writeFileSync(f.env.FAKE_HOLD, "");
+  const start = await f.codex.startJob({ prompt: "First", cwd: f.work, agent: "claude", sessionScope: SCOPE_A });
+  const id = start.agent_session_id;
+  await until(() => f.runs().length === 1);
+  fs.writeFileSync(f.env.FAKE_ACTIVE, JSON.stringify([{ sessionId: id, kind: "interactive", status: "idle", pid: process.pid }]));
+  // Both come while the session works. When it ends, the first goes on in a copy and the second waits behind it there.
+  const sending = Promise.all(["One", "Two"].map((prompt) => f.codex.sendTurn({ agentSessionId: id, sessionScope: SCOPE_A, prompt })));
+  await until(() => fs.readdirSync(path.join(f.env.SHAPES_CODEX_JOB_DIR, "sessions", "queue", `claude-${id}`)).filter((name) => /^\d{12}-/.test(name)).length === 2);
+  fs.rmSync(f.env.FAKE_HOLD);
+  await finished(f.codex, start.job_id);
+  fs.writeFileSync(f.env.FAKE_HOLD, "");
+  const sent = await sending;
+  fs.rmSync(f.env.FAKE_HOLD);
+  for (const receipt of sent) {
+    assert.notEqual(receipt.agent_session_id, id);
+    assert.equal(receipt.forked_from, id);
+    const ended = await finished(f.codex, receipt.job_id);
+    assert.deepEqual([ended.agent_session_id, ended.forked_from], [receipt.agent_session_id, id]); // Who asks only later follows it too.
+  }
+  assert.equal(sent[0].agent_session_id, sent[1].agent_session_id);
   assert.equal(f.runs().filter((run) => run.args.includes("--fork-session")).length, 1);
 });
 
 test("a Claude Code transcript reads as the conversation, without tool traffic or bookkeeping", (t) => {
   const { claudeTranscriptMessages } = require("../src/agent-sessions");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shapes-transcript-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   const file = path.join(dir, "s.jsonl");
   const lines = [
     { type: "summary", summary: "old" },
@@ -222,7 +257,7 @@ test("a Claude Code transcript reads as the conversation, without tool traffic o
 // A fake Codex app-server for the session transport.
 function codexServer(t, { configuredModel, models, thread }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shapes-codex-session-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   const executable = path.join(dir, "fake-codex");
   fs.writeFileSync(executable, `#!${process.execPath}
 const fs=require('node:fs');const input=[];
@@ -310,10 +345,12 @@ test("session routes take only their own fields and answer refusals with typed e
   };
   const capabilities = await (await fetch(`${base}/capabilities`)).json();
   assert.equal(capabilities.features.agent_sessions, true);
+  assert.equal(capabilities.features.session_queue, true);
   const start = await call("POST", "/agents/start", { prompt: "Add TODO.md", cwd: f.work, agent: "claude", session_scope: SCOPE_A, title: "Tod: todos", started_by: "Tod" });
   assert.equal(start.status, 202);
   const id = start.body.agent_session_id;
   await finished(f.codex, start.body.job_id);
+  await closed(f, id);
   const q = (scope, extra = "") => `?agent_session_id=${id}&session_scope=${scope}${extra}`;
 
   assert.equal((await call("GET", `/agents/read${q(SCOPE_A, "&limit=5&agent=claude")}`)).body.messages.length, 2);
@@ -325,7 +362,12 @@ test("session routes take only their own fields and answer refusals with typed e
   assert.equal((await call("POST", "/agents/send", { agent_session_id: id, session_scope: SCOPE_A, prompt: "x", cwd: "/" })).status, 400);
   fs.writeFileSync(f.env.FAKE_ACTIVE, JSON.stringify([{ sessionId: id, kind: "interactive", status: "busy", pid: process.pid }]));
   const held = await call("POST", "/agents/send", { agent_session_id: id, session_scope: SCOPE_A, prompt: "x" });
-  assert.deepEqual([held.status, held.body.error_type, held.body.holder_status], [409, "session_open_elsewhere", "busy"]);
+  assert.deepEqual([held.status, held.body.state, held.body.delivery, held.body.waiting_reason], [202, "queued", "waiting", "open_elsewhere"]);
+  const waiting = await call("GET", `/agents/session${q(SCOPE_A)}`);
+  assert.deepEqual([waiting.body.waiting_messages, waiting.body.open_elsewhere], [1, true]);
+  assert.equal((await call("POST", "/agents/cancel", { job_id: held.body.job_id })).status, 200);
+  const back = await call("GET", `/agents/status?wait=0&job_id=${held.body.job_id}`);
+  assert.deepEqual([back.body.state, back.body.delivery], ["cancelled", "not_delivered"]);
   fs.rmSync(f.env.FAKE_ACTIVE);
   const idle = await call("POST", "/agents/session/stop", { agent_session_id: id, session_scope: SCOPE_A });
   assert.deepEqual([idle.status, idle.body.stopped], [200, false]);
@@ -383,7 +425,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
   Object.assign(process.env, env);
   t.after(() => {
     for (const [key, value] of Object.entries(saved)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
   const runs = () => fs.readFileSync(env.FAKE_LOG, "utf8").trim().split("\n").map(JSON.parse);
   return { work, runs, codex: require("../src/codex") };

@@ -89,7 +89,8 @@ All agent endpoints require the same `X-Token` header as other machine actions:
   `wait=0` makes any status read immediate. Pending forms are private to the
   authenticated requesting human, not model tool context or other room members.
 - `POST /agents/cancel` accepts `{"job_id":"…"}`. `cancel_requested` confirms
-  the request, not that the process stopped. Check status afterward.
+  the request, not that the process stopped. `cleanup_confirmed` comes once the job
+  has ended and nothing it started runs any more; without it, ask again later.
 
 Native responses exclude raw logs and local diagnostic paths. Poll until
 `completed`, `failed`, `cancelled`, or `timed_out`; queued, running, and
@@ -194,7 +195,14 @@ own description or the program's name, never the raw command; the live
 `activity` line names a command's program the same way. `permission_denied` is only for a run
 that did not succeed because of a denial. The final assistant message is kept
 in the job's result file regardless of the log cap, and status adds
-`activity {text, at}` (the current step) and `started_at`. Claude Code can end a turn while a command it started in the background is still running; it stays alive and continues when that command reports. The job stays `running` for that time, and after a few seconds with nothing streamed its `activity` reads "Waiting on a command it left running" until it streams again.
+`activity {text, at}` (the current step) and `started_at`. Claude Code can answer
+while a command it started in the background still runs; it stays alive and
+continues when that command reports. The job stays `running` meanwhile, and after a
+few seconds its `activity` reads "Waiting on a command it left running" until
+something is streamed again. In a session a server left on doesn't hold the job, and
+the session takes more messages all the while (see below). A run without a session
+stays `running` until its process ends. An empty result after an answer, which Claude Code gives when such a
+command ends and there is nothing to say about it, never replaces the answer.
 
 Older Claude Code without host prompts still never skips permissions: it runs
 in the person's own mode (the same choice as above) with `--permission-prompts
@@ -220,6 +228,72 @@ request fingerprint: they come from the same chat message, so a retry whose
 download went differently is still the same request and keeps its first job.
 `/capabilities` advertises `features.agent_images` and
 `features.agent_any_folder`.
+
+**Messages to a working session.** `POST /agents/send` never refuses a message
+because its session is busy. Every message is a job of its own and answers with
+its own receipt; one that can't start at once waits in its session's line, in the
+order sent. `/capabilities` advertises `features.session_queue`. Status, and the
+receipt of the send, add:
+
+| Field | Meaning |
+|---|---|
+| `delivery` | `waiting`, `delivered` (the agent has it) or `not_delivered` (the job ended before that; the agent never saw it) |
+| `waiting_reason` | `working`, `open_elsewhere` (the person works in this session in their own app) or `usage_limit` |
+| `behind_job_id` | the job whose turn ran when the message was sent |
+| `waiting_until` | for `usage_limit`: when the account's limit resets |
+| `delivered_at` | when the agent took it |
+| `joined_job_id` | it went into that job's running turn; both end with the same answer |
+| `left_running` | on a finished job: how many commands it started still run |
+| `resumed` | how often a finished job went on by itself because such a command ended; `state`, `final` and `finished_at` are then those of the last time |
+
+A job without `delivery` was started directly. A waiting job is `queued`.
+
+- **Claude Code** gets a message over its open input and takes it at its next step,
+  or as its next turn; it reports when it did, and only then is the message
+  `delivered`. One process runs a session, and it stays open while a command it
+  started in the background runs. A version that doesn't report messages gets them
+  one by one between turns. A read-only run can't be handed messages, and a message
+  with other access than the running process needs one of its own: both go to the
+  next run (`--resume`). A server left on gets ten seconds and is then ended for it.
+- **Codex** takes a message into its running turn with `turn/steer`; where it can't,
+  the message is the next turn of the same thread.
+- **What a job still waits for** is part of the job: Claude Code's own helpers
+  (subagents), and a background command such as a test run, which brings it back
+  when it ends. The job stays `running` with its answer so far in `final`, and other
+  messages are answered meanwhile. A command that listens on a port is a server: it
+  stays on and the job is `completed`. So is a job whose command runs for more than
+  ten minutes; it is `resumed` when that ends. On Windows servers aren't recognized,
+  so there a job with a server ends after those ten minutes. A message that needs a
+  process of its own waits for such a long command, for an hour at most. If the command
+  has to end before it is done (that hour, a usage limit, the Bridge stopping), its job
+  is `resumed` too and ends `failed` with `error_type: "command_ended"`; its answer stays
+  in `final`. Stop for the session ends it without that.
+- **Stop** (`/agents/cancel` on the running job) ends that turn, with every message
+  the turn answers, and takes back what waited at that moment. Another job that still
+  waits for its own command or helper goes on, in the same process. `/agents/cancel`
+  on a waiting job takes back only that message; one that has joined a running turn stays
+  in it (`cancel_requested: false`). `/agents/cancel` on a job that only
+  waits for its command ends that command and leaves other jobs and waiting messages
+  alone. `/agents/session/stop` ends everything the session runs and takes back all
+  that waits, also between turns, when only a command it left running is there.
+  Every Stop also ends the commands the stopped turn had running, itself if the agent
+  is too slow to do it.
+- **The Bridge stops or restarts**: waiting messages stay on disk and go out when it
+  is back. A message nobody could take for a day ends `not_delivered` instead of
+  running out of the blue.
+- **Usage limit**: what waits is kept until the reset time Claude Code names, and
+  then goes out in its order. A new message is a reason to try at once: perhaps the
+  account works again. If it doesn't, all of them wait on, so a job can go from
+  `running` back to `queued` with `delivery: "waiting"`. Without a known reset time
+  within a day they end as `not_delivered`.
+- **Two programs never write one session.** While the person works in it in the
+  Claude app or a terminal, messages wait. Once it is only open there, they go on in
+  a copy with the same history (`forked_from`, `model_note`); once it is closed, in
+  the session itself. That holds too while a server left on keeps our own process
+  open: it ends for the next message, because it doesn't know what was written since.
+
+`GET /agents/session` adds `waiting_messages`. Nothing here calls a model: a message
+is given to the agent once.
 
 See the official [CLI reference](https://code.claude.com/docs/en/cli-reference),
 [headless guide](https://code.claude.com/docs/en/headless), and
