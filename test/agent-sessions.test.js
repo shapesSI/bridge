@@ -137,7 +137,9 @@ test("a message waits while the session's turn runs or while the person works in
   // Working in the person's Claude app: never two writers on one conversation.
   fs.writeFileSync(f.env.FAKE_ACTIVE, JSON.stringify([{ sessionId: id.toUpperCase(), kind: "interactive", status: "busy", pid: process.pid }]));
   const elsewhere = await f.codex.sendTurn({ agentSessionId: id, sessionScope: SCOPE_A, prompt: "Another" });
-  assert.deepEqual([elsewhere.delivery, elsewhere.waiting_reason], ["waiting", "open_elsewhere"]);
+  assert.equal(elsewhere.delivery, "waiting");
+  // The stopped process may need a moment to go; until then it waits for that.
+  await until(() => f.codex.publicStatus(elsewhere.job_id).waiting_reason === "open_elsewhere");
   assert.equal((await f.codex.sessionStatus({ agentSessionId: id, sessionScope: SCOPE_A })).open_elsewhere, true);
   assert.equal(f.runs().length, 1);
   assert.equal(f.codex.stopSession({ agentSessionId: id, sessionScope: SCOPE_A }).stopped, true, "Stop takes back the waiting message");

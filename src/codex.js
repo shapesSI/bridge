@@ -422,7 +422,8 @@ async function startJob({ promptFile, prompt: suppliedPrompt, input: suppliedInp
       withdraw(loadJob(id), "failed", `The message could not be kept for the session (${error.code || "storage failed"}), so it was not delivered.`);
       throw Object.assign(error, { jobId: id });
     }
-    return publicStatus(id);
+    const title = sessions.readRecord(sessionsDirectory(), agent, agentSessionId)?.title;
+    return { ...publicStatus(id), ...(title ? { session_title: title } : {}) };
   }
   if (sessionScope && agentSessionId) {
     try { saveSessionRecord({ agent, id: agentSessionId, scope: sessionScope, cwd, sandbox, title: sessionTitle, startedBy, jobId: id, executable, forkedFrom: forkFromSessionId }); }
@@ -650,7 +651,9 @@ function cancelJob(id, expectedAgent) {
   const directory = jobDir(id);
   const state = getStatus(id, expectedAgent);
   if (!TERMINAL.has(state.state)) {
-    if (state.joined_job_id && loadState(directory).takenBackLate) return { job_id: id, state: state.state, agent: state.agent, cancel_requested: false };
+    // It shares the turn of another job, which goes on: only Stop for that one, or for the session, ends it.
+    const shared = state.joined_job_id && loadJob(state.joined_job_id);
+    if (shared && !TERMINAL.has(shared.state.status)) return { job_id: id, state: state.state, agent: state.agent, cancel_requested: false };
     if (state.delivery === "waiting") takeBack(id);
     else {
       writePrivate(path.join(directory, "cancel"), "cancel\n");
@@ -688,8 +691,6 @@ function stopAsked(job) {
   let word;
   try { word = fs.readFileSync(file, "utf8"); } catch (error) { if (error.code === "ENOENT") return false; throw error; }
   if (word !== TAKE_BACK || !job.state.joinedJobId) return true;
-  job.state.takenBackLate = true;
-  saveState(job.directory, job.state);
   fs.rmSync(file, { force: true });
   return false;
 }
@@ -713,7 +714,7 @@ function delivered(job, changes = {}) {
 
 // A message was taken, and the agent did nothing with it: it waits again, before the others.
 function waitAgain(job, reason) {
-  for (const key of ["startedAt", "deliveredAt", "supervisorPid", "agentPid", "joinedJobId", "takenBackLate", "activity", "agentError", "error", "errorType"]) delete job.state[key];
+  for (const key of ["startedAt", "deliveredAt", "supervisorPid", "agentPid", "joinedJobId", "activity", "agentError", "error", "errorType"]) delete job.state[key];
   Object.assign(job.state, { status: "queued", waiting: { reason } });
   saveState(job.directory, job.state);
   queue.add(sessionsDirectory(), job.state.agent, job.state.agentSessionId, job.id, { first: true });
@@ -747,9 +748,13 @@ function currentTurn(state) {
 }
 
 // The account is at its limit. What waits is kept until that resets, when
-// Claude Code says so; otherwise it ends here with the reason.
-function holdUntil(agent, agentSessionId, time) {
-  for (const { jobId } of queue.waiting(sessionsDirectory(), agent, agentSessionId)) {
+// Claude Code says so; otherwise it ends here with the reason. A message that
+// was written after the limit was hit (`since`) is tried all the same.
+function holdUntil(agent, agentSessionId, time, since) {
+  const waiting = queue.waiting(sessionsDirectory(), agent, agentSessionId);
+  const after = ({ jobId }) => Date.parse(loadJob(jobId)?.state.createdAt) > since;
+  if (time && waiting.some(after)) { letGo(agent, agentSessionId); return; }
+  for (const { jobId } of waiting.filter((entry) => time || !after(entry))) {
     const job = loadJob(jobId), file = path.join(jobDir(jobId), "supervisor.lock");
     if (!job?.state.waiting || !queue.lock(file)) continue;
     if (time) {
@@ -763,7 +768,10 @@ function holdUntil(agent, agentSessionId, time) {
 // The person writes again before that time: perhaps the account works again, so
 // what was held is tried now. If it doesn't, the limit holds it as before.
 function tryHeld(agent, agentSessionId) {
-  if (queue.host(sessionsDirectory(), agent, agentSessionId)) return;
+  if (!queue.host(sessionsDirectory(), agent, agentSessionId)) letGo(agent, agentSessionId);
+}
+
+function letGo(agent, agentSessionId) {
   for (const { jobId } of inLine(agent, agentSessionId)) {
     const job = loadJob(jobId), file = path.join(jobDir(jobId), "supervisor.lock");
     if (!job?.state.waiting?.until || !queue.lock(file)) continue;
@@ -929,7 +937,8 @@ async function sendTurn({ agentSessionId, sessionScope, prompt, requestKey, sand
   for (const deadline = Date.now() + DELIVERY_LOOK_MS; Date.now() < deadline;) {
     await new Promise((resolve) => setTimeout(resolve, 50));
     const now = publicStatus(receipt.job_id);
-    if (now.delivery !== "waiting") return continued({ ...now, ...(receipt.deduplicated ? { deduplicated: true } : {}) });
+    const { session_title, deduplicated } = receipt;
+    if (now.delivery !== "waiting") return continued({ ...now, ...(session_title ? { session_title } : {}), ...(deduplicated ? { deduplicated } : {}) });
   }
   return receipt;
 }
@@ -1070,6 +1079,7 @@ function toCopy(job, record) {
   markForked(record, id);
   queue.open(directory, record.agent, id);
   writePrivate(path.join(job.directory, "request.json"), JSON.stringify(job.request));
+  queue.add(directory, record.agent, id, job.id); // Before its state says so: it is in line all the while.
   saveState(job.directory, job.state);
   moveWaiting(record.agent, original, id, job.id);
   live.copy(directory, record.agent, original, id);

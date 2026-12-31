@@ -263,12 +263,16 @@ A job without `delivery` was started directly. A waiting job is `queued`.
   messages are answered meanwhile. A command that listens on a port is a server: it
   stays on and the job is `completed`. So is a job whose command runs for more than
   ten minutes; it is `resumed` when that ends. On Windows servers aren't recognized,
-  so there a job with a server ends after those ten minutes.
+  so there a job with a server ends after those ten minutes. A message that needs a
+  process of its own waits for such a long command, for an hour at most. If the command
+  has to end before it is done (that hour, a usage limit, the Bridge stopping), its job
+  is `resumed` too and ends `failed` with `error_type: "command_ended"`; its answer stays
+  in `final`. Stop for the session ends it without that.
 - **Stop** (`/agents/cancel` on the running job) ends that turn, with every message
   the turn answers, and takes back what waited at that moment. Another job that still
   waits for its own command or helper goes on, in the same process. `/agents/cancel`
-  on a waiting job takes back only that message; if a running turn takes it in that
-  very moment, it stays in the turn it joined. `/agents/cancel` on a job that only
+  on a waiting job takes back only that message; one that has joined a running turn stays
+  in it (`cancel_requested: false`). `/agents/cancel` on a job that only
   waits for its command ends that command and leaves other jobs and waiting messages
   alone. `/agents/session/stop` ends everything the session runs and takes back all
   that waits, also between turns, when only a command it left running is there.
