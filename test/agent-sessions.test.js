@@ -199,6 +199,30 @@ test("two follow-ups at once to a session open in the Claude app make one copy",
   assert.equal(f.runs().filter((run) => run.args.includes("--fork-session")).length, 1);
 });
 
+test("a message that still waits when the one before it moved to a copy names that copy", async (t) => {
+  const f = claudeFixture(t);
+  fs.writeFileSync(f.env.FAKE_HOLD, "");
+  const start = await f.codex.startJob({ prompt: "First", cwd: f.work, agent: "claude", sessionScope: SCOPE_A });
+  const id = start.agent_session_id;
+  await until(() => f.runs().length === 1);
+  fs.writeFileSync(f.env.FAKE_ACTIVE, JSON.stringify([{ sessionId: id, kind: "interactive", status: "idle", pid: process.pid }]));
+  // Both come while the session works. When it ends, the first goes on in a copy and the second waits behind it there.
+  const sending = Promise.all(["One", "Two"].map((prompt) => f.codex.sendTurn({ agentSessionId: id, sessionScope: SCOPE_A, prompt })));
+  await until(() => fs.readdirSync(path.join(f.env.SHAPES_CODEX_JOB_DIR, "sessions", "queue", `claude-${id}`)).filter((name) => /^\d{12}-/.test(name)).length === 2);
+  fs.rmSync(f.env.FAKE_HOLD);
+  await finished(f.codex, start.job_id);
+  fs.writeFileSync(f.env.FAKE_HOLD, "");
+  const sent = await sending;
+  fs.rmSync(f.env.FAKE_HOLD);
+  for (const receipt of sent) {
+    assert.notEqual(receipt.agent_session_id, id);
+    assert.equal(receipt.forked_from, id);
+    assert.equal((await finished(f.codex, receipt.job_id)).agent_session_id, receipt.agent_session_id);
+  }
+  assert.equal(sent[0].agent_session_id, sent[1].agent_session_id);
+  assert.equal(f.runs().filter((run) => run.args.includes("--fork-session")).length, 1);
+});
+
 test("a Claude Code transcript reads as the conversation, without tool traffic or bookkeeping", (t) => {
   const { claudeTranscriptMessages } = require("../src/agent-sessions");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shapes-transcript-"));
