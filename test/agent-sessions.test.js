@@ -5,6 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const queue = require("../src/session-queue");
 
 const TERMINAL = new Set(["completed", "failed", "cancelled", "timed_out"]);
 const SCOPE_A = "a".repeat(64);
@@ -68,6 +69,10 @@ async function until(predicate) {
   throw new Error("Condition not reached.");
 }
 
+// The answer is there a moment before the session's process has let go of it.
+// Until then nobody can say whether somebody else has the session open.
+const closed = (f, id) => until(() => !queue.host(path.join(f.env.SHAPES_CODEX_JOB_DIR, "sessions"), "claude", id));
+
 test("a Claude Code session starts under its own id and later turns continue that same session", async (t) => {
   const f = claudeFixture(t);
   const start = await f.codex.startJob({ prompt: "Add TODO.md", cwd: f.work, agent: "claude", sandbox: "workspace-write",
@@ -92,6 +97,7 @@ test("a Claude Code session starts under its own id and later turns continue tha
   assert.equal(second.cwd, first.cwd);
   assert.ok(!second.args.includes("--tools"), "the session's write access carries over");
 
+  await closed(f, id);
   const status = await f.codex.sessionStatus({ agentSessionId: id, sessionScope: SCOPE_A });
   assert.equal(status.state, "idle");
   assert.equal(status.turns, 2);
@@ -140,6 +146,7 @@ test("a message waits while the session's turn runs or while the person works in
   assert.equal(elsewhere.delivery, "waiting");
   // The stopped process may need a moment to go; until then it waits for that.
   await until(() => f.codex.publicStatus(elsewhere.job_id).waiting_reason === "open_elsewhere");
+  await closed(f, id);
   assert.equal((await f.codex.sessionStatus({ agentSessionId: id, sessionScope: SCOPE_A })).open_elsewhere, true);
   assert.equal(f.runs().length, 1);
   assert.equal(f.codex.stopSession({ agentSessionId: id, sessionScope: SCOPE_A }).stopped, true, "Stop takes back the waiting message");
@@ -342,6 +349,7 @@ test("session routes take only their own fields and answer refusals with typed e
   assert.equal(start.status, 202);
   const id = start.body.agent_session_id;
   await finished(f.codex, start.body.job_id);
+  await closed(f, id);
   const q = (scope, extra = "") => `?agent_session_id=${id}&session_scope=${scope}${extra}`;
 
   assert.equal((await call("GET", `/agents/read${q(SCOPE_A, "&limit=5&agent=claude")}`)).body.messages.length, 2);

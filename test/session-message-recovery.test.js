@@ -85,6 +85,9 @@ test("a new message tries again before the limit ends; while it still holds, all
   const { first, second } = await limited(f);
   await finished(f, first.job_id);
   await reaches(f, second.job_id, (status) => status.waiting_reason === "usage_limit");
+  // What is sent while a process lets go is only tried at the next look.
+  const closed = () => until(() => queue.host(path.join(f.env.SHAPES_CODEX_JOB_DIR, "sessions"), "claude", first.agent_session_id), (host) => !host);
+  await closed();
   fs.writeFileSync(process.env.FAKE_LIMITED, "");
   const before = f.taken().length;
   const third = await f.send(first.agent_session_id, "does it work again?");
@@ -93,6 +96,7 @@ test("a new message tries again before the limit ends; while it still holds, all
     const waits = await reaches(f, job_id, (status) => status.waiting_reason === "usage_limit");
     assert.deepEqual([waits.state, waits.delivery, waits.error], ["queued", "waiting", null]);
   }
+  await closed();
   fs.rmSync(process.env.FAKE_LIMITED);
   const fourth = await f.send(first.agent_session_id, "and now?");
   for (const { job_id } of [second, third, fourth]) assert.equal((await finished(f, job_id)).state, "completed");
