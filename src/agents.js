@@ -116,6 +116,7 @@ async function inspectCandidate(id, executable, cwd) {
     ...(id === "claude" && /(?:^|\s)--name\b/.test(help.output) ? { nameFlag: true } : {}),
     // Private too: whether write runs can ask the person through this Bridge
     // (`--permission-prompt-tool stdio`) and run in Claude Code's auto mode.
+    ...(id === "claude" && help.output.includes("--include-partial-messages") ? { partialText: true } : {}),
     ...(id === "claude" && /"host"/.test(optionHelp(help.output, "--permission-prompts")) ? { hostPrompts: true } : {}),
     ...(id === "claude" && /"auto"/.test(optionHelp(help.output, "--permission-mode")) ? { autoMode: true } : {}),
     reason: authenticated ? "Installed and signed in. Provider availability is verified when a task runs."
@@ -189,7 +190,7 @@ async function inspectInstalls(id, cwd) {
     status: "not_installed", reason: `Install ${id === "claude" ? "Claude Code" : "Codex"} on this computer.` };
 }
 
-function publicAgent({ executable, transport, profile, nameFlag, hostPrompts, autoMode, ...agent }) { return agent; }
+function publicAgent({ executable, transport, profile, nameFlag, partialText, hostPrompts, autoMode, ...agent }) { return agent; }
 
 // The person's own Claude Code decides what needs asking: a defaultMode in
 // their settings (managed, user or project) wins. Without one, use auto mode,
@@ -305,7 +306,9 @@ function argumentsFor(agent, request) {
     // The person's own Claude Code: their permission mode and rules decide,
     // and whatever would prompt them comes to the chat as an approval.
     const args = ["--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-      "--permission-prompts", "host", "--permission-prompt-tool", "stdio"];
+      "--permission-prompts", "host", "--permission-prompt-tool", "stdio",
+      // Its words while it writes them, for the person who watches (live-steps.js).
+      ...(request.partialText ? ["--include-partial-messages"] : [])];
     if (request.permissionMode) args.push("--permission-mode", request.permissionMode);
     if (request.forkFromSessionId) {
       args.push("--resume", request.forkFromSessionId, "--fork-session", "--session-id", request.agentSessionId);

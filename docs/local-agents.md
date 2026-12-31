@@ -283,6 +283,29 @@ A job without `delivery` was started directly. A waiting job is `queued`.
   the session itself. That holds too while a server left on keeps our own process
   open: it ends for the next message, because it doesn't know what was written since.
 
+**Watching a session.** `GET /agents/live?job_id=…` gives what the agent does in that
+job's session, step by step: its words while it writes them, commands with their
+output, changed files with the lines added and removed, its to-do list, its helpers,
+and the approvals and questions it waits for. `/capabilities` advertises
+`features.live_steps`.
+
+- Without `after` it answers with the newest steps and `reset: true`. Pass the
+  `cursor` of one answer as `after` of the next: that read waits up to 20 seconds and
+  returns as soon as something is new (`wait=0` doesn't wait). A step comes back with
+  new values for its fields; `add` holds text that goes on where the last read ended.
+  `reset: true` later on means: forget the steps you have, these are the ones.
+- The kinds of steps and their fields are listed in `src/live-steps.js`. `state` is the
+  session's (`running`, `waiting_on_user` or `idle`) and `job_id` its last turn's job.
+- **For the computer's owner alone.** Unlike a status, a step holds the full command,
+  its output and file contents. A host shows it only to the signed-in person whose
+  computer this is, while they watch. It never stores it, logs it, shows it to other
+  people in a chat or gives it to a model.
+- The steps stay in a private file on the computer, at most a few megabytes a session,
+  for two weeks after the last one. Watching costs the agent nothing.
+- Claude Code only, so far. A Codex session has no steps yet.
+- Claude Code's own questions (`AskUserQuestion`) come as a form (`kind: "input"`) and
+  are answered through `/agents/respond` like any other.
+
 `GET /agents/session` adds `waiting_messages`. Nothing here calls a model: a message
 is given to the agent once.
 

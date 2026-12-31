@@ -19,6 +19,7 @@ const { replaceStateFile } = require("./state");
 const { normalizeSessionInput, runtimeSessionInput } = require("./session-input");
 const sessions = require("./agent-sessions");
 const queue = require("./session-queue");
+const live = require("./live-steps");
 const { runClaude } = require("./claude-run");
 
 const MAX_OUTPUT = 64 * 1024;
@@ -358,7 +359,7 @@ async function startJob({ promptFile, prompt: suppliedPrompt, input: suppliedInp
     selected = { ...runtime, id: "codex" };
   } else if (like) {
     // Another message for an agent that already runs this session.
-    selected = { id: like.agent, executable: like.executable, hostPrompts: like.claudeHost === true, nameFlag: like.nameFlag === true,
+    selected = { id: like.agent, executable: like.executable, hostPrompts: like.claudeHost === true, nameFlag: like.nameFlag === true, partialText: like.partialText === true,
       ...(like.personalProfile ? { transport: "bundled_personal", profile: like.personalProfile, version: bundledRuntime().version } : {}) };
   } else selected = preselected || await selectAgent(agent, cwd);
   agent = selected.id;
@@ -401,7 +402,8 @@ async function startJob({ promptFile, prompt: suppliedPrompt, input: suppliedInp
     ...(claudeHost ? { claudeHost: true } : {}),
     ...(permissionMode ? { permissionMode } : {}),
     ...(sessionScope ? { sessionScope, title: sessionTitle, startedBy, agentSessionId, resumeSessionId, forkFromSessionId,
-      ...(agent === "claude" && selected.nameFlag ? { nameFlag: true } : {}) } : {}) }));
+      ...(agent === "claude" && selected.nameFlag ? { nameFlag: true } : {}),
+      ...(agent === "claude" && selected.partialText ? { partialText: true } : {}) } : {}) }));
   saveState(directory, state);
   if (requestKey) {
     let existing;
@@ -1036,6 +1038,7 @@ function toCopy(job, record) {
   writePrivate(path.join(job.directory, "request.json"), JSON.stringify(job.request));
   saveState(job.directory, job.state);
   moveWaiting(record.agent, original, id, job.id);
+  live.copy(directory, record.agent, original, id);
   queue.close(directory, record.agent, original);
 }
 
@@ -1114,6 +1117,22 @@ function stopSession({ agentSessionId, sessionScope }) {
   const cancelled = cancelJob(turn.job_id, agent);
   return { agent_session_id: id, ...marker, agent, stopped: cancelled.cancel_requested === true,
     job_id: turn.job_id, state: cancelled.state, cancel_requested: cancelled.cancel_requested };
+}
+
+/**
+ * What the agent does in this job's session, for the computer's owner who
+ * watches it (live-steps.js). It follows the session into its copy.
+ */
+function liveSteps({ jobId, after }) {
+  const job = UUID.test(jobId || "") && loadJob(jobId);
+  if (!job) throw new Error("No local job has that id.");
+  const { agent, agentSessionId } = job.state, scope = job.request.sessionScope;
+  if (!scope) throw new Error("This job has no session to watch.");
+  if (!agentSessionId) return { steps: [], cursor: null, reset: true, state: "running" }; // A new Codex thread gets its id in a moment.
+  const record = latestFork(scopedRecord(agentSessionId, scope), scope), last = lastTurn(record);
+  const working = last && !TERMINAL.has(last.state);
+  return { ...live.read(sessionsDirectory(), agent, record.agent_session_id, after), agent, agent_session_id: record.agent_session_id,
+    state: working ? last.state : "idle", ...(last ? { job_id: last.job_id } : {}) };
 }
 
 function listSessions({ sessionScope, limit = 10 }) {
@@ -1520,7 +1539,7 @@ async function supervise(id) {
 }
 
 const CLAUDE_RUN = { writePrivate, saveState, noteActivity, deniedSummary, failureReason, bindSession, delivered, withdraw, holdUntil, currentTurn,
-  stopAsked, waitElsewhere, othersInSession, sessionFileSize, sessionsDirectory, loadJob, BRIDGE_STOPPED, MAX_OUTPUT, BACKGROUND_WAIT, BACKGROUND_WAIT_NOTE_MS, FAILURE_HINTS };
+  stopAsked, waitElsewhere, othersInSession, sessionFileSize, live, sessionsDirectory, loadJob, BRIDGE_STOPPED, MAX_OUTPUT, BACKGROUND_WAIT, BACKGROUND_WAIT_NOTE_MS, FAILURE_HINTS };
 
 // Runs one job. `ended`: its process is gone and the Bridge wasn't stopped, so another may follow.
 function runJob(job) {
@@ -1640,4 +1659,4 @@ async function superviseExec({ directory, state, request }) {
 }
 
 module.exports = { startJob, getStatus, publicStatus, listJobs, cancelJob, respondJob, supervise, validateCwd, onDiskPath, failureReason, jobEvents, resumeContext, MAX_OUTPUT,
-  keepWaitingMessages, sendTurn, sessionStatus, readSession, stopSession, listSessions };
+  keepWaitingMessages, sendTurn, sessionStatus, readSession, stopSession, listSessions, liveSteps };
