@@ -929,14 +929,16 @@ async function sendTurn({ agentSessionId, sessionScope, prompt, requestKey, sand
   };
   const receipt = await withSessionLock(record.agent_session_id, () => turn(record.agent_session_id));
   if (receipt.delivery !== "waiting" || receipt.waiting_reason !== "working") return receipt;
-  // An agent between two steps takes it at once: then the receipt already says delivered.
-  for (const deadline = Date.now() + DELIVERY_LOOK_MS; Date.now() < deadline;) {
+  // An agent between two steps takes it at once: then the receipt already says
+  // delivered. One that still waits can have moved to a copy of the session.
+  const { session_title, deduplicated } = receipt;
+  let now;
+  for (const deadline = Date.now() + DELIVERY_LOOK_MS; ;) {
     await new Promise((resolve) => setTimeout(resolve, 50));
-    const now = publicStatus(receipt.job_id);
-    const { session_title, deduplicated } = receipt;
-    if (now.delivery !== "waiting") return continued({ ...now, ...(session_title ? { session_title } : {}), ...(deduplicated ? { deduplicated } : {}) });
+    now = publicStatus(receipt.job_id);
+    if (now.delivery !== "waiting" || Date.now() >= deadline) break;
   }
-  return receipt;
+  return continued({ ...now, ...(session_title ? { session_title } : {}), ...(deduplicated ? { deduplicated } : {}) });
 }
 const DELIVERY_LOOK_MS = 1500;
 
