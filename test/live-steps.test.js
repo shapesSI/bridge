@@ -12,7 +12,7 @@ const { normalizeRequest, nativeResponse } = require("../src/approvals");
 const { fixture, reaches, finished, working, until, sleep, SCOPE } = require("./fixtures/claude-session");
 
 const ID = "11111111-1111-4111-8111-111111111111", OTHER = "22222222-2222-4222-8222-222222222222";
-const directory = (t) => { const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shapes-live-")); t.after(() => fs.rmSync(dir, { recursive: true, force: true })); return dir; };
+const directory = (t) => { const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shapes-live-")); t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })); return dir; };
 const merge = (steps, page) => {
   if (page.reset) steps.clear();
   for (const { add, ...fields } of page.steps) {

@@ -191,7 +191,7 @@ test("a message to a session at work doesn't wait for a check of the agent", asy
 
 test("a lock from before the computer started belongs to nobody, whatever runs under its number now", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shapes-lock-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   const file = path.join(dir, "supervisor.lock"), before = new Date(Date.now() - os.uptime() * 1000 - 60000);
   fs.writeFileSync(file, String(process.ppid));
   assert.equal(queue.lock(file), false);
@@ -205,7 +205,7 @@ test("of several processes that want one lock at the same moment, one gets it, a
   const code = `const { lock } = require(${JSON.stringify(require.resolve("../src/session-queue"))});
     process.on("message", ({ file, at }) => { while (Date.now() < at); const got = lock(file); setTimeout(() => process.send(got), 20); });`;
   const workers = Array.from({ length: 4 }, () => spawn(process.execPath, ["-e", code], { stdio: ["ignore", "ignore", "inherit", "ipc"] }));
-  t.after(() => { workers.forEach((worker) => worker.kill()); fs.rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { workers.forEach((worker) => worker.kill()); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
   for (let round = 0; round < 100; round++) {
     const file = path.join(dir, `lock-${round}`), at = Date.now() + (round ? 5 : 1000);
     if (round % 2) fs.writeFileSync(file, "999999");
