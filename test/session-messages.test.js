@@ -67,8 +67,9 @@ test("Stop for a job that only waits leaves the others at work", async (t) => {
   await reaches(f, first.job_id, (status) => status.activity?.text === "Waiting on a command it left running");
   const second = await f.send(first.agent_session_id, "work:1200 fix the header");
   await working(f, second.job_id);
-  f.codex.cancelJob(first.job_id);
+  assert.equal(f.codex.cancelJob(first.job_id).cleanup_confirmed, undefined);
   assert.equal((await finished(f, first.job_id)).state, "cancelled");
+  assert.equal(f.codex.cancelJob(first.job_id).cleanup_confirmed, true);
   assert.equal(f.codex.publicStatus(second.job_id).state, "running");
   assert.deepEqual([(await finished(f, second.job_id)).final, f.codex.publicStatus(first.job_id).state], ["answer to work:1200 fix the header", "cancelled"]);
 });

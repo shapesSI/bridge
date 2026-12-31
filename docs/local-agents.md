@@ -89,7 +89,8 @@ All agent endpoints require the same `X-Token` header as other machine actions:
   `wait=0` makes any status read immediate. Pending forms are private to the
   authenticated requesting human, not model tool context or other room members.
 - `POST /agents/cancel` accepts `{"job_id":"…"}`. `cancel_requested` confirms
-  the request, not that the process stopped. Check status afterward.
+  the request, not that the process stopped. `cleanup_confirmed` comes once the job
+  has ended and nothing it started runs any more; without it, ask again later.
 
 Native responses exclude raw logs and local diagnostic paths. Poll until
 `completed`, `failed`, `cancelled`, or `timed_out`; queued, running, and

@@ -357,7 +357,7 @@ test("late HTTP cancel preserves a settled gateway failure or completion and per
     for (let attempt = 0; attempt < 2; attempt++) {
       const cancelled = await f.request("/agents/cancel", { job_id: id });
       assert.equal(cancelled.status, 200);
-      assert.deepEqual(cancelled.body, { job_id: id, state: expected, agent: "codex", cancel_requested: false });
+      assert.deepEqual(cancelled.body, { job_id: id, state: expected, agent: "codex", cancel_requested: false, cleanup_confirmed: true });
     }
     assert.equal(fs.readFileSync(receipt, "utf8"), before);
     assert.equal(fs.existsSync(path.join(f.jobs, id, "cancel")), false);

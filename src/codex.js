@@ -654,7 +654,12 @@ function cancelJob(id, expectedAgent) {
       if (state.agent_session_id) for (const { jobId } of queue.waiting(sessionsDirectory(), state.agent, state.agent_session_id)) takeBack(jobId);
     }
   }
-  return { job_id: id, state: state.state, agent: state.agent, cancel_requested: !TERMINAL.has(state.state) || state.cancel_requested };
+  // Whoever asked for the stop can leave it at that: its end is saved, by the
+  // process that ran it, and nothing it started is left.
+  const over = TERMINAL.has(loadState(directory).status) && !state.left_running
+    && !["process_exit_unconfirmed", "tool_transport_cleanup_unconfirmed"].includes(state.error_type);
+  return { job_id: id, state: state.state, agent: state.agent, cancel_requested: !TERMINAL.has(state.state) || state.cancel_requested,
+    ...(over ? { cleanup_confirmed: true } : {}) };
 }
 
 // A message nobody has taken yet is taken back here and now. One already handed
