@@ -7,7 +7,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { record, read, copy, story, claudeSteps, codexSteps } = require("../src/live-steps");
+const { record, read, copy, watch, story, storyOf, claudeSteps, codexSteps } = require("../src/live-steps");
 const { normalizeRequest, nativeResponse } = require("../src/approvals");
 const { fixture, reaches, finished, working, until, sleep, SCOPE } = require("./fixtures/claude-session");
 
@@ -122,6 +122,22 @@ test("a chat gets its words and its steps in a few words, never a command, outpu
   const over = told([...events, result("e", "ok", { structuredPatch: [] }), say("m3", "Done, it works.")], "Done, it works.");
   assert.deepEqual(over.said, ["I look at the page first.", "The tests fail."]);
   assert.deepEqual(told([say("m1", "Nothing to do.")], "Nothing to do.").said, []);
+});
+
+test("the owner's steps carry the ids and words of the chat's, so one can lie over the other", (t) => {
+  const folder = directory(t), job = { id: OTHER, directory: folder };
+  const watched = watch(() => job), at = new Date().toISOString();
+  watched.put({ id: "a", kind: "command", state: "running", at });
+  watched.put({ id: "a", title: "", command: "npm test -- --all" });
+  watched.put({ id: "a", state: "done", ended_at: at, output: "12 passed" });
+  watched.open(folder, "claude", ID);
+  watched.put({ id: "b", kind: "edit", state: "running", at, file: "page.html", path: "app/page.html" });
+  watched.put({ id: "c", kind: "read", state: "running", at, title: "notes.md", parent: "helper" });
+  watched.ended(job, "");
+  watched.close();
+  const { steps } = read(folder, "claude", ID);
+  assert.deepEqual(steps.map((step) => [step.id, step.words]), [["a", ["Running npm", "Ran npm"]], ["b", ["Editing page.html", "Edited page.html"]], ["c", undefined]]);
+  assert.deepEqual(storyOf(folder).steps.map((step) => [step.id, [step.text, step.done]]), steps.slice(0, 2).map((step) => [step.id, step.words]));
 });
 
 test("a chat gets the last steps of a long run, and how many there were", () => {

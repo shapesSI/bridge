@@ -8,7 +8,8 @@
 //   {"id": "…", "add": {"text"}}  more text for a step that is being written
 // and a step looks like
 //   id, kind, state (running, done, failed, stopped, denied), at, ended_at,
-//   job (whose turn it is part of), parent (the helper that did it), and by kind:
+//   job (whose turn it is part of), parent (the helper that did it), words (the step
+//   in a few words, while it runs and after it, as its chat shows it), and by kind:
 //   message  text: what the agent was asked
 //   text     text (Markdown), as it is written
 //   thinking (that it thinks, never what)
@@ -206,6 +207,13 @@ function story() {
       if (parts.size > 4 * (SAID + SHOWN)) parts.delete([...parts].find(([, { state }]) => state !== "running")?.[0]);
       return part.kind !== "text" || part.state !== "running";
     },
+    /** A step in a few words, once it has some, and each time they change. */
+    news(id) {
+      const part = parts.get(id), words = part && part.kind !== "text" && WORDS[part.kind](part)?.map((text) => start(text, 160));
+      if (!words || words.join() === part.told) return null;
+      part.told = words.join();
+      return words;
+    },
     /** `answer`: what the job ended with. A chat shows that by itself, so it is no part of what it said on the way. */
     view(answer) {
       const said = [], steps = [];
@@ -261,11 +269,14 @@ function watch(current) {
     put(change) {
       const job = current();
       if (change.at && !change.job && job) change = { ...change, job: job.id };
+      if (!owners.has(change.id) && change.at && job) owners.set(change.id, change.job);
+      const owner = owners.get(change.id);
+      let own = stories.get(owner);
+      if (!own && owner && owner === job?.id) stories.set(owner, own = { directory: job.directory, story: story(), timer: null });
+      if (own?.story.put(change)) own.timer ||= setTimeout(tell, STORY_MS, own);
+      const words = own?.story.news(change.id);
+      if (words) change = { ...change, words };
       if (feed) feed.put(change); else if (before.length < 1000) before.push(change);
-      if (!owners.has(change.id)) { if (!change.at || !job) return; owners.set(change.id, change.job); }
-      let own = stories.get(owners.get(change.id));
-      if (!own) { if (owners.get(change.id) !== job?.id) return; stories.set(job.id, own = { directory: job.directory, story: story(), timer: null }); }
-      if (own.story.put(change)) own.timer ||= setTimeout(tell, STORY_MS, own);
     },
     /** The job has ended with this answer. */
     ended(job, answer) { const own = stories.get(job.id); if (own) tell(own, answer); },

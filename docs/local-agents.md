@@ -307,7 +307,9 @@ and the approvals and questions it waits for. `/capabilities` advertises
   people in a chat or gives it to a model.
 - The steps stay in a private file on the computer, at most a few megabytes a session,
   for two weeks after the last one. Watching costs the agent nothing.
-- Every step has the `job` whose turn it is part of.
+- Every step has the `job` whose turn it is part of, and `words`: the step in a few
+  words while it runs and after it, the same ones as in `story` below. The ids are the
+  same too, so a host can lay one over the other.
 - Personal Claude Code and Codex sessions alike. The built-in runtime has its own events.
 - Claude Code's own questions (`AskUserQuestion`) come as a form (`kind: "input"`) and
   are answered through `/agents/respond` like any other.
