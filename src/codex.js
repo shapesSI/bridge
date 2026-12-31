@@ -576,6 +576,8 @@ function getStatus(id, expectedAgent) {
     ...(typeof state.forkedFrom === "string" ? { forked_from: state.forkedFrom } : {}),
     ...(typeof state.modelNote === "string" ? { model_note: state.modelNote } : {}),
     ...deliveryStatus(state),
+    // It has answered, and still waits for something it started.
+    ...(state.answered && !TERMINAL.has(state.status) ? { answered: true } : {}),
     // What the agent actually got and ran under: how many of the person's
     // images, and Claude Code's own permission mode from its init event.
     ...(Number.isInteger(state.images) ? { images: state.images } : {}),
@@ -1119,6 +1121,9 @@ function stopSession({ agentSessionId, sessionScope }) {
     job_id: turn.job_id, state: cancelled.state, cancel_requested: cancelled.cancel_requested };
 }
 
+// What this job's chat may show of its work to everybody in it.
+const jobStory = (id) => live.storyOf(jobDir(id));
+
 /**
  * What the agent does in this job's session, for the computer's owner who
  * watches it (live-steps.js). It follows the session into its copy.
@@ -1155,15 +1160,22 @@ async function superviseInteractive({ id: ownId, directory, state, request }) {
   let steering = null, steerAfter = 0, bridgeStopped = false;
   let stopped, failed = false, timer, poll, session, toolProxy, toolBroker, resourceClosure;
   const logs = { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
+  // What it does, step by step, for the person who watches and for the chat. The built-in runtime has its own.
+  const own = { id: ownId, directory, state, request };
+  const watched = request.gateway ? null : live.watch(() => joined.at(-1) || own);
+  const steps = watched && live.codexSteps(watched.put, { cwd: request.cwd });
+  const show = (work) => { if (watched) try { work(); } catch { /* A full disk, say. The work itself goes on. */ } };
+  const watchSession = (id) => show(() => { if (request.sessionScope) watched.open(sessionsDirectory(), "codex", id); });
   const persist = () => {
     state.pendingRequests = [...pending.values()].map((value) => value.display);
     if (!stopped) state.status = pending.size ? "waiting_on_user" : "running";
     saveState(directory, state);
   };
-  const clearRequest = (nativeId) => {
+  const clearRequest = (nativeId, outcome = "stopped") => {
     for (const [id, value] of pending) {
       if (value.native.id !== nativeId) continue;
       pending.delete(id);
+      show(() => watched.put({ id, state: outcome, ended_at: new Date().toISOString() }));
       fs.rmSync(path.join(directory, `${id}.request.json`), { force: true });
       fs.rmSync(path.join(directory, `${id}.response.json`), { force: true });
     }
@@ -1203,6 +1215,7 @@ async function superviseInteractive({ id: ownId, directory, state, request }) {
       joined.push(job);
       delivered(job, { status: "running", startedAt: new Date().toISOString(), supervisorPid: process.pid, agentPid: state.agentPid,
         threadId: state.threadId, joinedJobId: ownId });
+      show(() => watched.put(live.messageStep(job)));
     } catch (error) {
       steerAfter = error.unsupported ? Infinity : Date.now() + 2000;
       queue.unlock(lock);
@@ -1210,6 +1223,8 @@ async function superviseInteractive({ id: ownId, directory, state, request }) {
   };
   Object.assign(state, { supervisorPid: process.pid, status: "running", startedAt: new Date().toISOString() });
   persist();
+  if (state.agentSessionId) watchSession(state.agentSessionId);
+  show(() => watched.put(live.messageStep(own)));
   try {
     if (fs.existsSync(path.join(directory, "cancel"))) { stopped = "cancelled"; return { ended: true }; }
     if (request.gateway) toolProxy = createNativeToolProxy({ gateway: request.gateway, token: process.env.SHAPES_NATIVE_TOOL_TOKEN,
@@ -1239,11 +1254,13 @@ async function superviseInteractive({ id: ownId, directory, state, request }) {
       onEvent(value) {
         if (request.gateway) value = redactRuntimeValue(value);
         if (!request.gateway) for (const job of [{ directory, state }, ...joined]) noteActivity(job.directory, job.state, value);
+        show(() => steps.event(value));
         if (state.sessionId) appendJobEvent(directory, value);
         if (value.type === "usage.updated") { state.usage = value.usage; state.runtimeUsageTotal = value.total_usage; persist(); }
         if (value.type === "thread.started") {
           state.threadId = value.thread_id;
           if (request.sessionScope) bindSession(state, request, value.thread_id);
+          watchSession(value.thread_id);
           persist();
         }
         if (value.type === "model.substituted") {
@@ -1272,6 +1289,7 @@ async function superviseInteractive({ id: ownId, directory, state, request }) {
           writePrivate(path.join(directory, "result.txt"), result.subarray(0, MAX_OUTPUT));
         }
       },
+      ...(watched ? { onLive(value) { show(() => steps.event(value)); } } : {}),
       onDiagnostic(kind, chunk) {
         if (!Object.prototype.hasOwnProperty.call(logs, kind)) return;
         if (request.gateway && process.env.SHAPES_RUNTIME_TOKEN) chunk = Buffer.from(String(chunk).split(process.env.SHAPES_RUNTIME_TOKEN).join("[redacted]"));
@@ -1288,6 +1306,7 @@ async function superviseInteractive({ id: ownId, directory, state, request }) {
           pending.set(display.id, { native, display });
           writePrivate(path.join(directory, `${display.id}.request.json`), JSON.stringify({ native, display }));
           persist();
+          show(() => watched.put(live.askStep(joined.at(-1) || own, display, native.params?.itemId)));
         } catch {
           failed = true;
           state.errorType = "unsupported_approval";
@@ -1310,7 +1329,7 @@ async function superviseInteractive({ id: ownId, directory, state, request }) {
           const response = JSON.parse(fs.readFileSync(file, "utf8"));
           if (response.cancel) { stop("cancelled"); return; }
           session.respond(value.native.id, response.result);
-          clearRequest(value.native.id);
+          clearRequest(value.native.id, "done");
         } catch {
           failed = true;
           state.error = "The local agent could not accept the response. The task stopped.";
@@ -1365,7 +1384,9 @@ async function superviseInteractive({ id: ownId, directory, state, request }) {
     // The terminal state is the job's last write: whoever sees it can rely
     // on the complete event history (and may remove the job directory).
     if (state.sessionId) appendJobEvent(directory, { type: "job.finished", state: state.status });
+    show(() => { steps.over(); for (const job of [own, ...joined]) watched.ended(job, readOutput(directory, "result.txt")); });
     saveState(directory, state);
+    show(() => { for (const { id } of [own, ...joined]) watched.put(live.endStep({ id, state })); watched.close(); });
     for (const job of joined) {
       const result = readOutput(directory, "result.txt");
       if (result) writePrivate(path.join(job.directory, "result.txt"), result);
@@ -1414,30 +1435,20 @@ function resumeContext(id) {
     inputContext: state.inputDelivered ? state.inputContext || {} : {} };
 }
 
-// "What it's doing now" for the chat's task card: one short line from the
-// agent's own stream (a step it named, a command, a file), never its private
-// reasoning. Saved at most every two seconds.
-// A command's program name only ("Running git"): commands can carry secrets
-// and the line can reach a group chat.
-function commandName(command) {
-  let text = Array.isArray(command) ? command.join(" ") : String(command || "");
-  text = text.replace(/^\s*(?:\S*[\\/])?(?:ba|z|da)?sh(?:\.exe)?\s+-\w*c\s+['"]?/i, "");
-  const token = text.trim().split(/\s+/).find((part) => part && !part.includes("=")) || "";
-  const name = path.basename(token.replace(/['"`]/g, ""));
-  return /^[A-Za-z0-9._+-]{1,40}$/.test(name) ? `Running ${name}` : "Running a command";
-}
-
 // How a denied action is named in receipts: the agent's own description of a
 // command, or the file's name; never the raw command or full path.
 function deniedSummary(tool, input) {
   const value = input && typeof input === "object" ? input : {};
   if (typeof value.description === "string" && value.description.trim()) return value.description;
-  if (tool === "Bash") return commandName(value.command);
+  if (tool === "Bash") return live.commandName(value.command);
   const file = value.file_path || value.notebook_path;
   if (typeof file === "string" && file) return `Editing ${path.basename(file)}`;
   return "";
 }
 
+// "What it's doing now" for the chat's task card: one short line from the
+// agent's own stream (a step it named, a command's program, a file), never its
+// private reasoning. Saved at most every two seconds.
 function activityLine(value) {
   const short = (text, limit = 160) => String(text || "").replace(/\s+/g, " ").trim().slice(0, limit);
   const base = (file) => path.basename(String(file || ""));
@@ -1447,7 +1458,7 @@ function activityLine(value) {
     for (const block of [...value.message.content].reverse()) {
       if (block?.type === "tool_use") {
         const input = block.input || {};
-        if (block.name === "Bash") return short(input.description || commandName(input.command));
+        if (block.name === "Bash") return short(input.description || live.commandName(input.command));
         if (["Edit", "MultiEdit", "Write", "NotebookEdit"].includes(block.name)) return short(`Editing ${base(input.file_path || input.notebook_path)}`);
         if (block.name === "Read") return short(`Reading ${base(input.file_path)}`);
         if (["Grep", "Glob"].includes(block.name)) return "Searching the code";
@@ -1458,7 +1469,7 @@ function activityLine(value) {
     }
   }
   const item = value?.item;
-  if (value?.type === "item.started" && item?.type === "command_execution") return commandName(item.command);
+  if (value?.type === "item.started" && item?.type === "command_execution") return live.commandName(item.command);
   if (value?.type === "item.started" && item?.type === "file_change") return "Editing files";
   if (value?.type === "item.completed" && item?.type === "agent_message" && item.text?.trim()) return short(item.text.split(/(?<=[.!?])\s/)[0]);
   return "";
@@ -1538,7 +1549,7 @@ async function supervise(id) {
   } finally { if (held) queue.close(sessionsDirectory(), agent, held); }
 }
 
-const CLAUDE_RUN = { writePrivate, saveState, noteActivity, deniedSummary, failureReason, bindSession, delivered, withdraw, holdUntil, currentTurn,
+const CLAUDE_RUN = { readOutput, writePrivate, saveState, noteActivity, deniedSummary, failureReason, bindSession, delivered, withdraw, holdUntil, currentTurn,
   stopAsked, waitElsewhere, othersInSession, sessionFileSize, live, sessionsDirectory, loadJob, BRIDGE_STOPPED, MAX_OUTPUT, BACKGROUND_WAIT, BACKGROUND_WAIT_NOTE_MS, FAILURE_HINTS };
 
 // Runs one job. `ended`: its process is gone and the Bridge wasn't stopped, so another may follow.
@@ -1659,4 +1670,4 @@ async function superviseExec({ directory, state, request }) {
 }
 
 module.exports = { startJob, getStatus, publicStatus, listJobs, cancelJob, respondJob, supervise, validateCwd, onDiskPath, failureReason, jobEvents, resumeContext, MAX_OUTPUT,
-  keepWaitingMessages, sendTurn, sessionStatus, readSession, stopSession, listSessions, liveSteps };
+  keepWaitingMessages, sendTurn, sessionStatus, readSession, stopSession, listSessions, liveSteps, jobStory };

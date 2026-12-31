@@ -55,7 +55,6 @@ const WRITES_MS = Number(process.env.SHAPES_SESSION_WRITES_MS) || 3000;
 const LOOK_MS = 2000;
 const IDLE_MS = 2000;
 const POLL_MS = 250;
-const ENDS = { completed: "done", cancelled: "stopped" };
 const DAY_MS = 24 * 60 * 60 * 1000;
 const NOT_SHOWN = "This approval couldn't be shown in the shapesSI chat. Continue without it, or say what you need.";
 const LIMIT = /usage limit|rate limit|spend(?:ing)? limit|hit your (?:[\w-]+ ){0,3}limit|limit resets|\b429\b|quota|too many requests|credit balance|out of credits/i;
@@ -67,7 +66,7 @@ const LIMIT = /usage limit|rate limit|spend(?:ing)? limit|hit your (?:[\w-]+ ){0
  */
 async function runClaude(first, tools) {
   const { writePrivate, saveState, noteActivity, deniedSummary, failureReason, bindSession, delivered, withdraw, holdUntil, currentTurn, sessionsDirectory,
-    stopAsked, waitElsewhere, othersInSession, sessionFileSize, live, loadJob, BRIDGE_STOPPED, MAX_OUTPUT, BACKGROUND_WAIT, BACKGROUND_WAIT_NOTE_MS, FAILURE_HINTS } = tools;
+    stopAsked, readOutput, waitElsewhere, othersInSession, sessionFileSize, live, loadJob, BRIDGE_STOPPED, MAX_OUTPUT, BACKGROUND_WAIT, BACKGROUND_WAIT_NOTE_MS, FAILURE_HINTS } = tools;
   const { request } = first;
   const inSession = Boolean(request.sessionScope);
   const sessionId = first.state.agentSessionId; // Messages wait under this id, whatever id the run reports.
@@ -87,8 +86,9 @@ async function runClaude(first, tools) {
   // Only a run that asks its host keeps its input open, for approvals and for more messages.
   let inputClosed = !request.claudeHost, idleSince = null;
   // What it does, step by step, for the person who watches.
-  const watched = inSession ? live.record(sessionsDirectory(), "claude", sessionId) : null;
-  const steps = watched && live.claudeSteps(watched.put, { cwd: request.cwd });
+  const watched = live.watch(() => turn.at(-1) || openJobs()[0] || first);
+  if (inSession) watched.open(sessionsDirectory(), "claude", sessionId);
+  const steps = live.claudeSteps(watched.put, { cwd: request.cwd });
   let limitResetsAt = null, limited = false, limitText, lastFinished = Date.now();
   let lineBuffer = "";
   const decoder = new StringDecoder("utf8");
@@ -108,9 +108,7 @@ async function runClaude(first, tools) {
   const between = () => turnsDone > 0 && !turn.length && !settling;
   const free = () => between() && !openJobs().length;
   const attempt = (work) => { try { work(); } catch { /* A full disk, say. The next look tries again. */ } };
-  const show = (step) => attempt(() => watched?.put(step));
-  const showMessage = (job) => show({ id: `message:${job.id}`, kind: "message", state: "done", at: new Date().toISOString(), job: job.id,
-    text: String(job.request.prompt || "").slice(0, 20000), ...(job.request.images?.length ? { images: job.request.images.length } : {}) });
+  const show = (step) => attempt(() => watched.put(step));
   const cancelAsked = (job) => fs.existsSync(path.join(job.directory, "cancel"));
   const send = (value) => { if (inputClosed) return; try { child.stdin.write(JSON.stringify(value) + "\n"); } catch {} };
   const closeInput = () => {
@@ -170,6 +168,7 @@ async function runClaude(first, tools) {
     // Never approve what the chat can't show; the agent hears why.
     const refuse = () => {
       answer(value.request_id, { behavior: "deny", message: NOT_SHOWN });
+      attempt(() => steps.denied(ask.tool_use_id));
       addDenied(job, { tool: ask.tool_name, summary: deniedSummary(ask.tool_name, ask.input) });
     };
     let display;
@@ -178,16 +177,17 @@ async function runClaude(first, tools) {
       display = normalizeRequest(native);
     } catch { refuse(); save(job); return; }
     try {
-      pending.set(display.id, { native, display, requestId: value.request_id, job });
+      pending.set(display.id, { native, display, requestId: value.request_id, job, step: ask.tool_use_id });
       writePrivate(path.join(job.directory, `${display.id}.request.json`), JSON.stringify({ native, display }));
       persistPending(job);
-      show({ id: display.id, kind: "ask", state: "running", at: new Date().toISOString(), job: job.id, step: ask.tool_use_id, request: display });
+      show(live.askStep(job, display, ask.tool_use_id));
     } catch { pending.delete(display.id); refuse(); } // Unsaved means nobody can answer it: deny now rather than leave Claude Code waiting.
   }
   function answerHost(id, entry, response) {
     answer(entry.requestId, response.result);
     entry.outcome = response.result?.behavior === "deny" ? "denied" : "done";
     if (response.result?.behavior === "deny") {
+      attempt(() => steps.denied(entry.step));
       addDenied(entry.job, { tool: entry.native.params.tool_name, summary: deniedSummary(entry.native.params.tool_name, entry.native.params.input), by: "person" });
     }
     clearHostRequest(id); // Removed from pending first, so a failed save never answers twice.
@@ -197,7 +197,7 @@ async function runClaude(first, tools) {
 
   // Claude Code took this message.
   function begin(job) {
-    showMessage(job);
+    show(live.messageStep(job));
     // Word about a helper that ended can still come, after this message: its jobs keep waiting for it.
     const waits = (settling?.held || []).filter((jobs) => jobs.some((item) => reported.includes(item)));
     if (settling) settling.groups = settling.groups.filter((jobs) => !waits.includes(jobs));
@@ -226,6 +226,7 @@ async function runClaude(first, tools) {
     if (!group && (group = holding.find((jobs) => !about || jobs.includes(about)))) holding = holding.filter((jobs) => jobs !== group);
     const job = about || openJobs()[0] || jobs.filter((item) => item.begun).at(-1);
     turn = group || (job ? [job] : []);
+    for (const { state } of turn) delete state.answered;
   }
 
   // A finished job is working again. Not for every turn: one that only takes
@@ -245,12 +246,13 @@ async function runClaude(first, tools) {
     const left = commandsOf(job);
     Object.assign(job.state, detail, { status, pendingRequests: [], finishedAt: new Date().toISOString() });
     if (left && !stopped) job.state.leftRunning = left; else delete job.state.leftRunning;
+    delete job.state.answered;
     job.open = false;
     lastFinished = Date.now();
+    attempt(() => watched.ended(job, readOutput(job.directory, "result.txt")));
     if (job === first) clearTimeout(deadline);
     try { saveState(job.directory, job.state); unsaved.delete(job); } catch { unsaved.add(job); }
-    show({ id: `end:${job.id}`, kind: "end", job: job.id, state: ENDS[status] || "failed", at: job.state.finishedAt,
-      ...(job.state.error ? { error: job.state.error } : {}) });
+    show(live.endStep(job));
     // A job that still waits is what the session is doing now.
     const waiting = !stopped && holding.flat().find((item) => item.open);
     if (waiting) currentTurn(waiting.state);
@@ -316,7 +318,7 @@ async function runClaude(first, tools) {
 
   function endTurn(value) {
     const members = turn.length ? turn : openJobs().slice(0, 1);
-    attempt(() => steps?.over());
+    attempt(() => steps.over());
     turn = [];
     turnsDone++;
     const text = typeof value.result === "string" ? value.result.trim() : "";
@@ -329,7 +331,10 @@ async function runClaude(first, tools) {
       if (typeof value.session_id === "string") state.threadId = value.session_id;
       state.permissionDenials = Math.max(state.permissionDenials || 0, denials.length);
       // Named by the agent's own description, never the raw command or path: receipts can reach a group chat.
-      for (const denial of denials) addDenied(job, { tool: denial?.tool_name, summary: deniedSummary(denial?.tool_name, denial?.tool_input) });
+      for (const denial of denials) {
+        addDenied(job, { tool: denial?.tool_name, summary: deniedSummary(denial?.tool_name, denial?.tool_input) });
+        attempt(() => steps.denied(denial?.tool_use_id));
+      }
       if (succeeded && text) {
         Object.assign(job, { answered: true, answeredAt: Date.now(), failed: false });
         delete state.agentError; delete state.errorType;
@@ -360,6 +365,8 @@ async function runClaude(first, tools) {
     [probes, probeAfter] = [0, 0];
     if (!group.some(waits)) { settle(group); return; }
     holding.push(group);
+    // The answer is there, though something it started still runs.
+    for (const job of group) if (job.answered) job.state.answered = true;
     group.forEach(save);
     settle([]);
   }
@@ -404,7 +411,7 @@ async function runClaude(first, tools) {
 
   function event(value) {
     if (stopped === "limited") return;
-    attempt(() => steps?.event(value));
+    attempt(() => steps.event(value));
     if (value.type === "stream_event") return;
     if (value.type === "control_request" && request.claudeHost) { hostRequest(value); return; }
     if (value.type === "control_cancel_request" && request.claudeHost) {
@@ -595,7 +602,7 @@ async function runClaude(first, tools) {
       { cwd: request.cwd, env: agentEnvironment(), detached: true, cleanupReceipt: true, stdio: ["pipe", "pipe", "pipe"] });
     if (child.pid) { first.state.agentPid = child.pid; saveState(first.directory, first.state); }
     child.stdin.on("error", () => {}); // Early CLI exits can close stdin before the prompt is consumed.
-    showMessage(first);
+    show(live.messageStep(first));
     // The person's images go in the same first message as their task.
     const message = JSON.stringify({ ...agentImages.claudeUserMessage(request.prompt, request.images), uuid: first.uuid }) + "\n";
     if (request.claudeHost) child.stdin.write(message); // Stays open for approvals and further messages.
@@ -647,7 +654,7 @@ async function runClaude(first, tools) {
     } else for (const group of [...groups, ...left.filter((job) => !grouped.has(job)).map((job) => [job])]) end(group.filter((job) => job.open), exit);
     for (const job of jobs) if (job.state.leftRunning) { delete job.state.leftRunning; save(job); }
     giveBack();
-    attempt(() => { steps?.over({ everything: true }); watched?.close(); });
+    attempt(() => { steps.over({ everything: true }); watched.close(); });
     return outcome(cleanup?.processExited === false);
   } catch (error) {
     quiet();
@@ -658,7 +665,7 @@ async function runClaude(first, tools) {
         : "Claude Code stopped unexpectedly before reporting a result. Open Claude Code on this computer to check that it works, then retry." });
     }
     giveBack();
-    attempt(() => { steps?.over({ everything: true }); watched?.close(); });
+    attempt(() => { steps.over({ everything: true }); watched.close(); });
     return outcome();
   }
 }

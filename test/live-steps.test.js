@@ -7,7 +7,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { record, read, copy, claudeSteps } = require("../src/live-steps");
+const { record, read, copy, story, claudeSteps, codexSteps } = require("../src/live-steps");
 const { normalizeRequest, nativeResponse } = require("../src/approvals");
 const { fixture, reaches, finished, working, until, sleep, SCOPE } = require("./fixtures/claude-session");
 
@@ -28,6 +28,14 @@ function shown(events, options) {
   for (const event of events) typeof event === "function" ? event(maker) : maker.event(event);
   return [...steps.values()].map(({ at, ended_at, ...step }) => step);
 }
+// What its chat shows of the same events.
+function told(events, answer, make = claudeSteps) {
+  const own = story(), maker = make((change) => own.put(change), { cwd: "/work" });
+  for (const event of events) typeof event === "function" ? event(maker) : maker.event(event);
+  const view = own.view(answer);
+  return { said: view.said.map((piece) => piece.text), steps: view.steps.map((step) => [step.text, step.done, step.ok]), count: view.step_count, view };
+}
+const say = (id, text) => ({ type: "assistant", message: { id, model: "x", content: [{ type: "text", text }] } });
 const stream = (event, parent) => ({ type: "stream_event", event, parent_tool_use_id: parent || null });
 const use = (id, name, input, parent) => ({ type: "assistant", message: { id: "m", model: "x", content: [{ type: "tool_use", id, name, input }] }, parent_tool_use_id: parent || null });
 const result = (id, content, details, more) => ({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, content, ...more }] }, tool_use_result: details });
@@ -91,6 +99,61 @@ test("a helper's steps name the helper, and the to-do list is one step that chan
   assert.deepEqual(steps[0], { id: "h", kind: "helper", state: "done", title: "Count the files", background: true, now: "Running ls" });
   assert.equal(steps[1].parent, "h");
   assert.deepEqual(steps.slice(2), [{ id: "todo", kind: "todo", items: [{ text: "Three", state: "running" }] }]);
+});
+
+test("a chat gets its words and its steps in a few words, never a command, output, path or refusal", () => {
+  const events = [
+    say("m1", "I look at the page first."),
+    use("a", "Read", { file_path: "/work/private/page.html" }), result("a", "secret-content"),
+    use("b", "Bash", { command: "curl -H 'x: secret-token' example.com" }), result("b", "secret-output", { stdout: "secret-output" }),
+    use("c", "Bash", { command: "npm test", description: "Running the tests" }), result("c", "Exit code 1", "Error", { is_error: true }),
+    use("h", "Agent", { description: "Count the files" }), use("h1", "Bash", { command: "ls", description: "Helper's own" }, "h"),
+    use("d", "Bash", { command: "rm -rf secret-folder", description: "Delete the folder" }), (maker) => maker.denied("d"), result("d", "secret-refusal", "Error", { is_error: true }),
+    say("m2", "The tests fail."),
+    use("e", "Edit", { file_path: "/work/private/page.html", old_string: "secret-old", new_string: "secret-new" }),
+  ];
+  const now = told(events);
+  assert.deepEqual(now.said, ["I look at the page first.", "The tests fail."]);
+  assert.deepEqual(now.steps, [["Reading page.html", "Read page.html", true], ["Running curl", "Ran curl", true], ["Running the tests", "Ran the tests", false],
+    ["Count the files", "Count the files", undefined], ["Editing page.html", "Edited page.html", undefined]]);
+  assert.equal(now.count, 5);
+  assert.doesNotMatch(JSON.stringify(now.view), /secret|private|Delete the folder|Helper's own/);
+  // Its answer stands in the chat by itself.
+  const over = told([...events, result("e", "ok", { structuredPatch: [] }), say("m3", "Done, it works.")], "Done, it works.");
+  assert.deepEqual(over.said, ["I look at the page first.", "The tests fail."]);
+  assert.deepEqual(told([say("m1", "Nothing to do.")], "Nothing to do.").said, []);
+});
+
+test("a chat gets the last steps of a long run, and how many there were", () => {
+  const events = Array.from({ length: 500 }, (_, i) => [say(`m${i}`, `word ${i} ${"x".repeat(3000)}`), use(`t${i}`, "Read", { file_path: `/work/${i}.txt` }), result(`t${i}`, "")]).flat();
+  const { said, steps, count, view } = told(events);
+  assert.deepEqual([steps.length, steps.at(-1)[0], count], [30, "Reading 499.txt", 500]);
+  assert.ok(said.length >= 6 && said.at(-1).startsWith("word 499") && JSON.stringify(view).length < 40000);
+});
+
+test("Codex shows the same kinds of steps", () => {
+  const item = (type, value) => ({ type: `item.${type}`, item: value });
+  const events = [
+    { type: "item.text", item_id: "a", text: "I ch" }, { type: "item.text", item_id: "a", text: "ange it." }, item("completed", { id: "a", type: "agent_message", text: "I change it." }),
+    { type: "plan.updated", plan: [{ step: "Change the title", status: "inProgress" }, { step: "Test it", status: "pending" }] },
+    item("started", { id: "r", type: "reasoning", summary: ["private"] }), item("completed", { id: "r", type: "reasoning", summary: ["private"] }),
+    item("started", { id: "c", type: "command_execution", command: "/bin/zsh -lc 'git status'", status: "in_progress" }),
+    item("completed", { id: "c", type: "command_execution", command: "/bin/zsh -lc 'git status'", status: "completed", exitCode: 0, aggregatedOutput: "clean" }),
+    item("started", { id: "f", type: "file_change", status: "in_progress", changes: [{ path: "/work/src/page.html", kind: { type: "update" }, diff: "@@ -4,2 +4,2 @@\n <body>\n-<h1>Hello</h1>\n+<h1>Hi</h1>\n" }, { path: "/work/new.txt", kind: { type: "add" }, diff: "one\ntwo\n" }] }),
+    item("completed", { id: "f", type: "file_change", status: "completed", changes: [{ path: "/work/src/page.html", kind: { type: "update" }, diff: "@@ -4,2 +4,2 @@\n <body>\n-<h1>Hello</h1>\n+<h1>Hi</h1>\n" }, { path: "/work/new.txt", kind: { type: "add" }, diff: "one\ntwo\n" }] }),
+    item("started", { id: "d", type: "command_execution", command: "rm -rf x", status: "in_progress" }), item("completed", { id: "d", type: "command_execution", command: "rm -rf x", status: "declined" }),
+    item("started", { id: "w", type: "mcp_tool_call", server: "s", tool: "look", arguments: { q: 1 }, status: "in_progress" }), (maker) => maker.over(),
+  ];
+  const steps = new Map(), maker = codexSteps((change) => merge(steps, { steps: [change] }), { cwd: "/work" });
+  for (const event of events) typeof event === "function" ? event(maker) : maker.event(event);
+  const all = [...steps.values()].map(({ at, ended_at, ...step }) => step);
+  assert.deepEqual(all.map(({ id, kind, state }) => [id, kind, state]), [["a", "text", "done"], ["todo", "todo", undefined], ["r", "thinking", "done"], ["c", "command", "done"],
+    ["f:0", "edit", "done"], ["f:1", "edit", "done"], ["d", "command", "denied"], ["w", "tool", "stopped"]]);
+  assert.deepEqual([all[0].text, all[1].items[0], all[3].output], ["I change it.", { text: "Change the title", state: "running" }, "clean"]);
+  assert.deepEqual([all[4].path, all[4].patch, all[4].added, all[4].removed], [path.join("src", "page.html"), [{ old: 4, new: 4, lines: [" <body>", "-<h1>Hello</h1>", "+<h1>Hi</h1>"] }], 1, 1]);
+  assert.deepEqual([all[5].change, all[5].patch[0].lines], ["created", ["+one", "+two"]]);
+  assert.doesNotMatch(JSON.stringify(all), /private/);
+  assert.deepEqual(told(events, undefined, codexSteps).steps.map(([text]) => text), ["Running git", "Editing page.html", "Editing new.txt", "Using look"]);
 });
 
 test("a reader gets what is new since its last read, folded, and a fresh start when the feed starts over", async (t) => {
@@ -185,6 +248,27 @@ test("the route waits for something new, takes only the token's holder, and know
   assert.equal((await get(`job_id=${first.job_id}&path=/etc`))[0], 400);
   assert.ok((await get("job_id=nope"))[0] >= 400);
   assert.doesNotMatch(said.join("").split("\n").filter((line) => line.includes("[bridge]")).join("\n"), /live|build|step/i);
+});
+
+test("a status has the job's story only when its page asks, and says that it has answered while something still runs", async (t) => {
+  const f = fixture(t), token = "watch-token";
+  const { startServer } = require("../src/server");
+  const server = await startServer({ port: 0, token });
+  t.after(() => server.close());
+  const status = async (id, more = "") => (await fetch(`http://127.0.0.1:${server.address().port}/agents/status?job_id=${id}&wait=0${more}`, { headers: { "x-token": token } })).json();
+  const reach = async (read, done) => { for (let i = 0; i < 200; i++) { const value = await read(); if (done(value)) return value; await sleep(40); } throw new Error("The status did not get there."); };
+  const first = await f.start("command:2500 start the tests");
+  await reach(() => status(first.job_id), (value) => value.answered === true);
+  const second = await f.send(first.agent_session_id, "look at the header");
+  await finished(f, second.job_id);
+  assert.equal((await status(first.job_id)).answered, true);
+  assert.equal((await status(first.job_id)).story, undefined);
+  const { story: running } = await reach(() => status(first.job_id, "&steps=1"), (value) => value.story?.said.length);
+  assert.match(running.said[0].text, /start the tests/);
+  await finished(f, first.job_id);
+  const over = await status(first.job_id, "&steps=1"), other = await status(second.job_id, "&steps=1");
+  assert.deepEqual([over.answered, over.state, other.state], [undefined, "completed", "completed"]);
+  assert.ok(!over.story.said.some((piece) => piece.text === over.final) && !JSON.stringify(other.story || {}).includes("start the tests"));
 });
 
 test("nothing of it reaches a status or a log", async (t) => {

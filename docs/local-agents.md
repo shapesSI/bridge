@@ -302,9 +302,19 @@ and the approvals and questions it waits for. `/capabilities` advertises
   people in a chat or gives it to a model.
 - The steps stay in a private file on the computer, at most a few megabytes a session,
   for two weeks after the last one. Watching costs the agent nothing.
-- Claude Code only, so far. A Codex session has no steps yet.
+- Every step has the `job` whose turn it is part of.
+- Personal Claude Code and Codex sessions alike. The built-in runtime has its own events.
 - Claude Code's own questions (`AskUserQuestion`) come as a form (`kind: "input"`) and
   are answered through `/agents/respond` like any other.
+
+**What a chat may show to everybody in it.** `GET /agents/status?job_id=…&steps=1` adds
+`story`: `said`, what the agent wrote on the way (whole pieces, without its answer), and
+`steps`, its last thirty steps in a few words (`text` while one runs, `done` after it, its
+times and `ok`), with their number in `step_count`. It never has a command, output, path,
+file content, a helper's own steps or an action its owner refused. Without `steps=1` a
+status stays as it was, so that a model that asks for one isn't given all this to read.
+A status says `answered: true` while a job has its answer and still waits for something it
+started.
 
 `GET /agents/session` adds `waiting_messages`. Nothing here calls a model: a message
 is given to the agent once.

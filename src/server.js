@@ -37,7 +37,7 @@ const { elevationStatus, adminAvailable } = require("./command-shell");
 const commandJobs = require("./command-jobs");
 const { URL } = require("node:url");
 const { startJob, publicStatus, listJobs, cancelJob, respondJob, sendTurn, sessionStatus,
-  readSession: readAgentSession, stopSession, listSessions, liveSteps } = require("./codex");
+  readSession: readAgentSession, stopSession, listSessions, liveSteps, jobStory } = require("./codex");
 const { listAgents } = require("./agents");
 const { normalizeImages } = require("./agent-images");
 const { expandHome } = require("./local-workspace");
@@ -465,7 +465,9 @@ function startServer({ port, token, computerControl = createComputerControl(), p
           const id = url.searchParams.get("job_id");
           log(`AGENT STATUS: ${id}`);
           const result = await waitForCodex(id, req, res, route === "/codex/status" ? "codex" : undefined, url.searchParams.get("wait") === "0");
-          if (!res.destroyed) return sendJson(res, 200, result);
+          // For the chat's own page, which shows them; the model only gets the status.
+          const story = url.searchParams.get("steps") === "1" ? jobStory(id) : null;
+          if (!res.destroyed) return sendJson(res, 200, story ? { ...result, story } : result);
           return;
         } catch (err) {
           return sendJson(res, 400, { error: err.message });
