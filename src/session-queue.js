@@ -45,10 +45,13 @@ function inFolder(target, work) {
   }
 }
 
-function add(directory, agent, id, jobId) {
+// `first`: a message that was taken and not used goes back in front of the others.
+// The line starts at 1001, so there is always room before it.
+function add(directory, agent, id, jobId, { first = false } = {}) {
   const target = folder(directory, agent, id);
   inFolder(target, () => {
-    const place = (waiting(directory, agent, id).at(-1)?.place || 0) + 1;
+    const line = waiting(directory, agent, id);
+    const place = first && line.length ? line[0].place - 1 : (line.at(-1)?.place || 1000) + 1;
     fs.writeFileSync(path.join(target, `${String(place).padStart(12, "0")}-${jobId}`), "", { mode: 0o600, flag: "wx" });
   });
 }
@@ -77,18 +80,48 @@ function holder(file) {
   } catch (error) { if (error.code === "ENOENT") return null; throw error; }
 }
 
-// A lock file names the process that holds it. One left by a process that is
-// gone (the computer shut down) is taken over; the rename makes sure that only
-// the lock that was read is removed, never one somebody took meanwhile.
+// The lock appears together with the number of its process, so nobody reads one
+// that doesn't say yet whose it is.
+function claim(file) {
+  const own = `${file}.${crypto.randomUUID()}.new`;
+  try {
+    fs.writeFileSync(own, String(process.pid), { mode: 0o600, flag: "wx" });
+    fs.linkSync(own, file);
+    return true;
+  } catch (error) {
+    if (error.code === "EEXIST") return false;
+    throw error;
+  } finally { fs.rmSync(own, { force: true }); }
+}
+
+const TAKEOVER_MS = 5000;
+
+// Removes a lock whose process is gone (the computer shut down). Only one
+// process at a time may do that to a lock: the one that gave this very file a
+// second name. So a lock somebody took meanwhile is never removed.
+function clearStale(file) {
+  const fileId = (name) => { try { return fs.statSync(name, { bigint: true }).ino; } catch (error) { if (error.code === "ENOENT") return null; throw error; } };
+  const id = fileId(file);
+  if (id === null) return;
+  const mark = `${file}.${id}.stale`;
+  try { fs.linkSync(file, mark); }
+  catch (error) {
+    if (error.code === "ENOENT") return;
+    if (error.code !== "EEXIST") throw error;
+    // Another process is doing it right now. One that died in that moment left its mark.
+    try { if (Date.now() - fs.statSync(mark).ctimeMs > TAKEOVER_MS) fs.rmSync(mark, { force: true }); } catch { /* It is gone. */ }
+    return;
+  }
+  try { if (!holder(mark) && fileId(file) === fileId(mark)) fs.rmSync(file, { force: true }); }
+  finally { fs.rmSync(mark, { force: true }); }
+}
+
+// A lock file names the process that holds it.
 function lock(file) {
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try { fs.writeFileSync(file, String(process.pid), { mode: 0o600, flag: "wx" }); return true; }
-    catch (error) { if (error.code !== "EEXIST") throw error; }
+  for (let attempt = 0; attempt < 5; attempt++) {
+    if (claim(file)) return true;
     if (holder(file)) return false;
-    const stale = `${file}.${crypto.randomUUID()}.stale`;
-    try { fs.renameSync(file, stale); } catch (error) { if (error.code === "ENOENT") continue; throw error; }
-    if (holder(stale)) { try { fs.linkSync(stale, file); } catch {} }
-    fs.rmSync(stale, { force: true });
+    clearStale(file);
   }
   return false;
 }

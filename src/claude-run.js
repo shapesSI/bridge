@@ -53,6 +53,8 @@ const REPORT_MS = Number(process.env.SHAPES_SESSION_LEAVE_MS) || 10000;
 // Claude Code writes the session's file within a moment of what it streams; what comes later is somebody else's.
 const WRITES_MS = Number(process.env.SHAPES_SESSION_WRITES_MS) || 3000;
 const LOOK_MS = 2000;
+// Claude Code ends a turn at once when it is asked to. One that doesn't is ended with its process.
+const INTERRUPT_MS = 5000;
 const IDLE_MS = 2000;
 const POLL_MS = 250;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -65,8 +67,8 @@ const LIMIT = /usage limit|rate limit|spend(?:ing)? limit|hit your (?:[\w-]+ ){0
  * Bridge itself was stopped or the process may still live, so nothing follows.
  */
 async function runClaude(first, tools) {
-  const { writePrivate, saveState, noteActivity, deniedSummary, failureReason, bindSession, delivered, withdraw, holdUntil, currentTurn, sessionsDirectory,
-    stopAsked, waitElsewhere, othersInSession, sessionFileSize, loadJob, BRIDGE_STOPPED, MAX_OUTPUT, BACKGROUND_WAIT, BACKGROUND_WAIT_NOTE_MS, FAILURE_HINTS } = tools;
+  const { writePrivate, saveState, noteActivity, deniedSummary, failureReason, bindSession, delivered, withdraw, waitAgain, inLine, holdUntil, currentTurn, sessionsDirectory,
+    stopAsked, waitElsewhere, othersInSession, findSessionFile, loadJob, BRIDGE_STOPPED, MAX_OUTPUT, BACKGROUND_WAIT, BACKGROUND_WAIT_NOTE_MS, FAILURE_HINTS } = tools;
   const { request } = first;
   const inSession = Boolean(request.sessionScope);
   const sessionId = first.state.agentSessionId; // Messages wait under this id, whatever id the run reports.
@@ -81,7 +83,7 @@ async function runClaude(first, tools) {
   let probing = null, probes = 0, probeAfter = 0;
   let settling = null; // Groups whose answer is there, for the moment in which their turn may still go on.
   let unsaved = new Set(); // Ended jobs whose state could not be written yet.
-  let quietSince = null, lastOutput = Date.now(), fileSize = null, foreign = false, looking = null, lookAfter = 0, alone = false;
+  let quietSince = null, lastOutput = Date.now(), fileSize = null, changed = false, foreign = false, interruptedAt = null, looking = null, lookAfter = 0, alone = false;
   let child, poll, deadline, shutdown, finishExit, stopped, bridgeStopped = false, backgroundWait;
   // Only a run that asks its host keeps its input open, for approvals and for more messages.
   let inputClosed = !request.claudeHost, idleSince = null;
@@ -95,7 +97,7 @@ async function runClaude(first, tools) {
   const openJobs = () => jobs.filter((job) => job.open);
   const helpersOf = (job) => [...tasks.values()].filter((task) => task.helper && task.job === job).length;
   const commandsOf = (job) => [...tasks.values()].filter((task) => !task.helper && task.job === job).length;
-  const waitingMessages = () => (inSession ? queue.waiting(sessionsDirectory(), "claude", sessionId) : []);
+  const waitingMessages = () => (inSession ? inLine("claude", sessionId) : []);
   // Whether this job goes on when something it started ends.
   const waits = (job) => helpersOf(job) > 0 || (Date.now() < (job.answeredAt || 0) + HOLD_MS
     && [...tasks.values()].some((task) => task.job === job && !task.server));
@@ -103,6 +105,8 @@ async function runClaude(first, tools) {
   // Between two turns: no message is being answered, though a job can still wait. And with none that waits either.
   const between = () => turnsDone > 0 && !turn.length && !settling;
   const free = () => between() && !openJobs().length;
+  // When the usage limit is over, if that is known and soon enough to wait for.
+  const limitEnds = () => (limitResetsAt > Date.now() - 60000 && limitResetsAt - Date.now() < DAY_MS ? limitResetsAt + 60000 : null);
   const attempt = (work) => { try { work(); } catch { /* A full disk, say. The next look tries again. */ } };
   const cancelAsked = (job) => fs.existsSync(path.join(job.directory, "cancel"));
   const send = (value) => { if (inputClosed) return; try { child.stdin.write(JSON.stringify(value) + "\n"); } catch {} };
@@ -242,13 +246,26 @@ async function runClaude(first, tools) {
     if (waiting) currentTurn(waiting.state);
   }
 
-  // Stop for a job that only waits, while others are at work: what it waits for ends, and the others go on.
+  // These jobs end now, with what they started. The others go on.
   function drop(jobs) {
     holding = holding.filter((group) => group !== jobs);
     for (const [task_id, task] of tasks) {
       if (jobs.includes(task.job)) send({ type: "control_request", request_id: crypto.randomUUID(), request: { subtype: "stop_task", task_id } });
     }
     for (const job of jobs) { job.dropped = true; finish(job, "cancelled"); }
+  }
+
+  // Stop for one job. The process goes on when others still need it: Claude Code ends the turn
+  // that runs, and the commands other jobs wait for stay.
+  function stopJob(job) {
+    const group = [holding, settling?.groups || [], [turn.filter((item) => item.open)]].flat().find((jobs) => jobs.includes(job)) || [];
+    if (!group.length || !openJobs().some((other) => !group.includes(other))) { stop("cancelled"); return; }
+    if (settling?.groups.includes(group)) return; // It has its answer and ends in this moment.
+    if (!holding.includes(group)) {
+      interruptedAt = Date.now();
+      send({ type: "control_request", request_id: crypto.randomUUID(), request: { subtype: "interrupt" } });
+    }
+    drop(group);
   }
 
   // These jobs got the same answer: the first one carries it, the others say whose turn they joined.
@@ -304,6 +321,7 @@ async function runClaude(first, tools) {
     const members = turn.length ? turn : openJobs().slice(0, 1);
     turn = [];
     turnsDone++;
+    interruptedAt = null;
     const text = typeof value.result === "string" ? value.result.trim() : "";
     const succeeded = value.subtype === "success" && value.is_error === false;
     const denials = Array.isArray(value.permission_denials) ? value.permission_denials : [];
@@ -329,7 +347,12 @@ async function runClaude(first, tools) {
       // A denial it worked around doesn't explain a usage limit, sign-in or network failure.
       const known = typeof state.agentError === "string" && FAILURE_HINTS.some(([, pattern]) => pattern.test(state.agentError));
       state.errorType = state.permissionDenials > 0 && !known ? "permission_denied" : "agent_error";
-      if (typeof state.agentError === "string" && LIMIT.test(state.agentError)) { limited = true; limitText = state.agentError; }
+      if (typeof state.agentError === "string" && LIMIT.test(state.agentError)) {
+        limited = true;
+        limitText = state.agentError;
+        // It had waited in line, and Claude Code did nothing with it: it waits on.
+        if (state.deliveredAt && !job.worked && limitEnds()) Object.assign(job, { begun: false, open: false, again: true });
+      }
     }
     if (!inSession) {
       closeInput(); // The run's turn is over, and its process ends it.
@@ -342,6 +365,7 @@ async function runClaude(first, tools) {
       return;
     }
     const group = members.filter((job) => job.open);
+    if (!group.length && jobs.some((job) => job.again)) { stop("limited"); return; }
     [probes, probeAfter] = [0, 0];
     if (!group.some(waits)) { settle(group); return; }
     holding.push(group);
@@ -423,7 +447,9 @@ async function runClaude(first, tools) {
     }
     const helper = Boolean(value.parent_tool_use_id);
     if (value.type === "assistant" && !helper && !value.error && value.message?.model !== "<synthetic>"
-        && (value.message?.content || []).some((part) => part?.type === "tool_use" || (part?.type === "text" && part.text?.trim()))) turn.forEach(wake);
+        && (value.message?.content || []).some((part) => part?.type === "tool_use" || (part?.type === "text" && part.text?.trim()))) {
+      for (const job of turn) { job.worked = true; wake(job); }
+    }
     const working = helper ? openJobs().filter((job) => helpersOf(job)) : turn;
     for (const job of working.length ? working : openJobs().slice(0, 1)) {
       if (!job.open) continue;
@@ -451,7 +477,11 @@ async function runClaude(first, tools) {
   // Has somebody else worked in this session since our last turn, or is doing so
   // now? Then this process no longer knows the whole conversation, and two would
   // write it. Asked for a message that comes between turns; it goes in after that.
-  const sizeNow = () => sessionFileSize(sessionId, request.cwd);
+  let sessionFile = null;
+  const sizeNow = () => {
+    sessionFile ||= findSessionFile(sessionId, request.cwd);
+    try { return sessionFile && fs.statSync(sessionFile).size; } catch { return null; }
+  };
   async function look() {
     const other = await othersInSession(sessionId, request.executable, child.pid);
     if (stopped || !between()) return;
@@ -479,7 +509,7 @@ async function runClaude(first, tools) {
     alone = false;
     for (const { jobId } of entries) {
       const job = loadJob(jobId);
-      if (!job?.state.waiting) { queue.remove(sessionsDirectory(), "claude", sessionId, jobId); continue; }
+      if (!job?.state.waiting) continue;
       if (Date.parse(job.state.waiting.until || 0) > Date.now()) return;
       // Other access than this process has: that message gets a process of its own.
       if (job.request.sandbox !== request.sandbox || job.request.claudeHost !== true) {
@@ -499,10 +529,10 @@ async function runClaude(first, tools) {
   function tick() {
     if (stopped) return;
     if (inSession && queue.endAsked(sessionsDirectory(), "claude", sessionId)) { stop("cancelled"); return; }
+    if (interruptedAt && Date.now() - interruptedAt > INTERRUPT_MS) { stop("cancelled"); return; }
     for (const job of openJobs().filter(stopAsked)) {
-      const jobs = holding.find((group) => group.includes(job));
-      if (!jobs || !openJobs().some((other) => !jobs.includes(other))) { stop("cancelled"); return; }
-      drop(jobs);
+      if (job.open) stopJob(job);
+      if (stopped) return;
     }
     for (const job of [...unsaved]) if (!job.open) { saveState(job.directory, job.state); unsaved.delete(job); }
     for (const [id, entry] of [...pending]) {
@@ -510,7 +540,7 @@ async function runClaude(first, tools) {
       if (!fs.existsSync(file)) continue;
       let response;
       try { response = JSON.parse(fs.readFileSync(file, "utf8")); } catch { continue; }
-      if (response.cancel) { stop("cancelled"); return; }
+      if (response.cancel) { stopJob(entry.job); return; }
       try { answerHost(id, entry, response); } catch { /* State is saved again on the next change or at the end. */ }
     }
     if (!inSession) return;
@@ -520,7 +550,13 @@ async function runClaude(first, tools) {
       job.takenBack = true;
       send({ type: "control_request", request_id: crypto.randomUUID(), request: { subtype: "cancel_async_message", message_uuid: job.uuid } });
     }
-    if (between() && Date.now() - lastOutput < WRITES_MS) fileSize = sizeNow();
+    // Between turns this process writes to the session's file only in the moment it says something.
+    // What changes while it is silent, seen twice, is somebody else's work: it no longer knows all of it.
+    const silent = Date.now() - lastOutput >= WRITES_MS;
+    if (between() && !silent) fileSize = sizeNow();
+    const now = between() && silent && fileSize !== null && sizeNow() !== fileSize;
+    if (now && changed) foreign = true;
+    changed = now;
     feed();
     if (!probing && Date.now() >= probeAfter && between() && holding.flat().some((job) => !helpersOf(job) && commandsOf(job))) {
       probeAfter = Date.now() + nextLook(probes++);
@@ -561,12 +597,13 @@ async function runClaude(first, tools) {
   };
   // What was handed to a process that ended before it took it goes back to waiting, in its place.
   const giveBack = () => {
-    for (const job of jobs) {
+    for (const job of [...jobs].reverse()) {
       if (job.begun) continue;
+      if (job.again) waitAgain(job, "usage_limit");
       if (cancelAsked(job)) withdraw(job, "cancelled");
       queue.unlock(path.join(job.directory, "supervisor.lock"));
     }
-    if (stopped === "limited") holdUntil("claude", sessionId, limitResetsAt && limitResetsAt - Date.now() < DAY_MS ? limitResetsAt + 60000 : null);
+    if (stopped === "limited") holdUntil("claude", sessionId, limitEnds());
   };
   const outcome = (exitUnconfirmed = false) => ({ ended: !bridgeStopped && !exitUnconfirmed });
 

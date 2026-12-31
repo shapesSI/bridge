@@ -9,6 +9,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { spawn } = require("node:child_process");
 const queue = require("../src/session-queue");
 const { fixture, reaches, finished, working, until, sleep, SCOPE } = require("./fixtures/claude-session");
 
@@ -108,6 +109,21 @@ test("a turn somebody else wrote into the session file makes our open process ou
   assert.equal(f.processes().length, 2);
 });
 
+test("their turn also counts when our process spoke after it", async (t) => {
+  const f = fixture(t, { SHAPES_SESSION_WRITES_MS: "400", SHAPES_SESSION_HOLD_MS: "300" });
+  const first = await f.start("forever serve the page, command:3500 build");
+  const id = first.agent_session_id, folder = path.join(f.env.CLAUDE_CONFIG_DIR, "projects", path.join(f.dir, "work").replace(/[^a-zA-Z0-9]/g, "-"));
+  fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(path.join(folder, `${id}.jsonl`), "{}\n");
+  await finished(f, first.job_id);
+  await sleep(1200);
+  fs.appendFileSync(path.join(folder, `${id}.jsonl`), "{}\n");
+  await reaches(f, first.job_id, (status) => status.resumed === 1 && status.state === "completed");
+  const next = await f.send(id, "after both");
+  assert.equal((await finished(f, next.job_id)).final, "answer to after both");
+  assert.equal(f.processes().length, 2);
+});
+
 test("taking a message back just as a running turn takes it doesn't stop that turn; Stop for the session does", async (t) => {
   const f = fixture(t);
   const first = await f.start("work:1500 build");
@@ -123,7 +139,9 @@ test("taking a message back just as a running turn takes it doesn't stop that tu
   await working(f, third.job_id);
   const fourth = await f.send(first.agent_session_id, "also");
   await reaches(f, fourth.job_id, (status) => status.joined_job_id);
-  f.codex.stopSession({ agentSessionId: first.agent_session_id, sessionScope: SCOPE });
+  fs.writeFileSync(jobFile(f, fourth.job_id, "cancel"), "take back\n");
+  await until(() => fs.existsSync(jobFile(f, fourth.job_id, "cancel")), (there) => !there, "Still asked to stop");
+  assert.equal(f.codex.stopSession({ agentSessionId: first.agent_session_id, sessionScope: SCOPE }).stopped, true);
   assert.deepEqual([(await finished(f, third.job_id)).state, (await finished(f, fourth.job_id)).state], ["cancelled", "cancelled"]);
 });
 
@@ -180,4 +198,19 @@ test("a lock from before the computer started belongs to nobody, whatever runs u
   fs.utimesSync(file, before, before);
   assert.equal(queue.lock(file), true);
   assert.equal(fs.readFileSync(file, "utf8"), String(process.pid));
+});
+
+test("of several processes that want one lock at the same moment, one gets it, also when a dead one left it", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shapes-lock-"));
+  const code = `const { lock } = require(${JSON.stringify(require.resolve("../src/session-queue"))});
+    process.on("message", ({ file, at }) => { while (Date.now() < at); const got = lock(file); setTimeout(() => process.send(got), 20); });`;
+  const workers = Array.from({ length: 4 }, () => spawn(process.execPath, ["-e", code], { stdio: ["ignore", "ignore", "inherit", "ipc"] }));
+  t.after(() => { workers.forEach((worker) => worker.kill()); fs.rmSync(dir, { recursive: true, force: true }); });
+  for (let round = 0; round < 100; round++) {
+    const file = path.join(dir, `lock-${round}`), at = Date.now() + (round ? 5 : 1000);
+    if (round % 2) fs.writeFileSync(file, "999999");
+    const got = await Promise.all(workers.map((worker) => new Promise((resolve) => { worker.once("message", resolve); worker.send({ file, at }); })));
+    assert.equal(got.filter(Boolean).length, 1, `round ${round}`);
+  }
+  assert.deepEqual(fs.readdirSync(dir).filter((name) => !/^lock-\d+$/.test(name)), []);
 });

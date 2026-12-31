@@ -7,6 +7,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
+const queue = require("../src/session-queue");
 const { fixture, reaches, finished, working, until, sleep, SCOPE } = require("./fixtures/claude-session");
 
 const state = (f, id) => JSON.parse(fs.readFileSync(path.join(f.env.SHAPES_CODEX_JOB_DIR, id, "state.json"), "utf8"));
@@ -75,6 +76,41 @@ test("at a usage limit messages wait until it resets, and are not spent on it", 
   assert.equal(f.codex.publicStatus(second.job_id).delivery, "waiting");
   change(f, second.job_id, (value) => { value.waiting.until = new Date(Date.now() - 1000).toISOString(); });
   assert.equal((await finished(f, second.job_id)).final, "answer to and then this");
+});
+
+test("a new message tries again before the limit ends; while it still holds, all wait on in their order", async (t) => {
+  const f = fixture(t, { FAKE_RESET: String(Math.floor(Date.now() / 1000) + 3600) });
+  t.after(() => { delete process.env.FAKE_LIMITED; });
+  process.env.FAKE_LIMITED = path.join(f.dir, "limited");
+  const { first, second } = await limited(f);
+  await finished(f, first.job_id);
+  await reaches(f, second.job_id, (status) => status.waiting_reason === "usage_limit");
+  fs.writeFileSync(process.env.FAKE_LIMITED, "");
+  const before = f.taken().length;
+  const third = await f.send(first.agent_session_id, "does it work again?");
+  await until(() => f.taken(), (taken) => taken.length > before, "It was not tried");
+  for (const { job_id } of [second, third]) {
+    const waits = await reaches(f, job_id, (status) => status.waiting_reason === "usage_limit");
+    assert.deepEqual([waits.state, waits.delivery, waits.error], ["queued", "waiting", null]);
+  }
+  fs.rmSync(process.env.FAKE_LIMITED);
+  const fourth = await f.send(first.agent_session_id, "and now?");
+  for (const { job_id } of [second, third, fourth]) assert.equal((await finished(f, job_id)).state, "completed");
+  assert.deepEqual(f.taken().slice(-3), ["and then this", "does it work again?", "and now?"]);
+});
+
+test("a message whose process died while taking it doesn't hold up the ones behind it", async (t) => {
+  const f = fixture(t);
+  const first = await f.start("begin"), id = first.agent_session_id, directory = path.join(f.env.SHAPES_CODEX_JOB_DIR, "sessions");
+  await finished(f, first.job_id);
+  await until(() => queue.host(directory, "claude", id), (host) => !host);
+  const dead = await f.codex.startJob({ prompt: "gone", cwd: path.join(f.dir, "work"), agent: "claude", sandbox: "workspace-write", sessionScope: SCOPE,
+    resumeSessionId: id, waiting: { reason: "working" } });
+  const file = path.join(f.env.SHAPES_CODEX_JOB_DIR, dead.job_id, "state.json"), { waiting, ...state } = JSON.parse(fs.readFileSync(file, "utf8"));
+  fs.writeFileSync(file, JSON.stringify({ ...state, status: "running", startedAt: new Date().toISOString(), supervisorPid: 999999 }));
+  const next = await f.send(id, "hello?");
+  assert.equal((await finished(f, next.job_id)).final, "answer to hello?");
+  assert.equal(f.codex.publicStatus(dead.job_id).state, "failed");
 });
 
 test("a usage limit without a known end says so instead of keeping a message forever", async (t) => {

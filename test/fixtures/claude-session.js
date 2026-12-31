@@ -17,6 +17,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // `work:MS` (a turn that long), `command:MS` / `helper:MS` (background work that
 // long), `quiet` (it has nothing to say when that ends), `ask` (an approval),
 // `limit` (the account's usage limit), `forever` (a server that stays on).
+// FAKE_LIMITED: while this file exists, the account is at its limit whatever the message says.
 // FAKE_SLOW_EXIT: it doesn't react when it is asked to end.
 // FAKE_NOTES_INSIDE: it takes note of ended work in the turn that runs.
 const FAKE = `
@@ -38,7 +39,7 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const say=text=>out({type:'assistant',message:{content:[{type:'text',text}]}});
 const old=Boolean(env.FAKE_OLD);
 const state=(m,value)=>{if(!old&&m.uuid)out({type:'command_lifecycle',command_uuid:m.uuid,state:value});};
-const queue=[],notes=[],tasks=new Map();let busy=false,ended=false,answered,n=0;
+const queue=[],notes=[],tasks=new Map();let busy=false,ended=false,interrupted=false,answered,n=0;
 const list=()=>out({type:'system',subtype:'background_tasks_changed',tasks:[...tasks].map(([task_id,task_type])=>({task_id,task_type,description:'x'}))});
 const result=(text,more)=>out({type:'result',subtype:'success',is_error:false,result:text,session_id:id,...more});
 function background(kind,ms,quiet){const task='t'+(++n);tasks.set(task,kind);list();
@@ -57,12 +58,13 @@ async function turn(first){
   if(text.includes('ask')){const request_id='req-'+(++n);
     out({type:'control_request',request_id,request:{subtype:'can_use_tool',tool_name:'Bash',input:{command:'git push',description:'Push '+text},description:'git push'}});
     await new Promise(r=>{answered=r;});}
-  if(text.includes('limit')){out({type:'rate_limit_event',rate_limit_info:{status:'rejected',...(env.FAKE_RESET?{resetsAt:Number(env.FAKE_RESET)}:{})}});
+  if(text.includes('limit')||fs.existsSync(env.FAKE_LIMITED||'')){out({type:'rate_limit_event',rate_limit_info:{status:'rejected',...(env.FAKE_RESET?{resetsAt:Number(env.FAKE_RESET)}:{})}});
     result("You've hit your weekly limit · resets 5am",{is_error:true});return;}
-  for(let left=w?Number(w[1]):0;left>0;left-=100){await sleep(100);
+  for(let left=w?Number(w[1]):0;left>0&&!interrupted;left-=100){await sleep(100);
     out({type:'assistant',message:{content:[{type:'tool_use',name:'Bash',input:{command:'x',description:'Step of '+text}}]}});
     if(env.FAKE_NOTES_INSIDE)notes.length=0;
     if(!old)while(queue.length)take(queue.shift(),texts);}
+  if(interrupted){interrupted=false;out({type:'result',subtype:'error_during_execution',is_error:true,errors:['aborted'],session_id:id});return;}
   const answer='answer to '+texts.join(' + ');say(answer);await sleep(20);result(answer);
 }
 async function next(){if(busy)return;busy=true;
@@ -74,6 +76,8 @@ if(host)require('node:readline').createInterface({input:process.stdin}).on('line
   if(m.type==='user'){const message={uuid:m.uuid,text:[].concat(m.message.content).map(p=>p.text??p).join('')};queue.push(message);state(message,'queued');next();}
   if(m.type==='control_response'){answered?.();}
   if(m.type==='control_request'&&m.request.subtype==='stop_task'){tasks.delete(m.request.task_id);list();notes.push('');next();}
+  if(m.type==='control_request'&&m.request.subtype==='interrupt'&&!env.FAKE_OLD){interrupted=busy;log({interrupted:busy});answered?.();
+    out({type:'control_response',response:{subtype:'success',request_id:m.request_id,response:{still_queued:queue.map(q=>q.uuid)}}});}
   if(m.type==='control_request'&&m.request.subtype==='cancel_async_message'){const i=queue.findIndex(q=>q.uuid===m.request.message_uuid);
     if(i>=0)state(queue.splice(i,1)[0],'cancelled');out({type:'control_response',response:{subtype:'success',request_id:m.request_id,response:{cancelled:i>=0}}});}
 }).on('close',()=>{ended=true;if(!busy&&!tasks.size)process.exit(0);});
