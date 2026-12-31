@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { startServer } = require("./server");
+const { keepWaitingMessages } = require("./codex");
 const { startTunnel } = require("./tunnel");
 const { apiRequest } = require("./account");
 const { stateDir, readState, writeState, removeState } = require("./state");
@@ -39,11 +40,13 @@ async function runDaemon({ serve = startServer, tunnelFactory = startTunnel, req
   permissions = getPermissions, requestNativePermissions = requestPermissions, awakeFactory = keepAwake,
   // A caller that replaces keep-awake (tests, fixtures) must not change this computer's power settings either.
   lidFactory = awakeFactory === keepAwake ? lidAwake : () => ({ status: () => "disabled", start() {}, request() {}, stop() {} }),
+  // Like the lid: a caller with its own server (tests) must not start this computer's waiting messages.
+  waitingFactory = serve === startServer ? keepWaitingMessages : () => ({ stop() {} }),
   disableStartup = disableStartupService, signal, heartbeatMs = 30000, retryMs = 1000,
   monotonicNow = () => performance.now(), callWatcherFactory = callWatcher } = {}) {
   const config = readState("config");
   if (!config?.device_token) throw new Error("Run shapes-bridge install to connect this computer.");
-  let stopping = false, server, tunnel, awake, lid, permissionBusy = false;
+  let stopping = false, server, tunnel, awake, lid, waiting, permissionBusy = false;
   let permissionState = {}, connection = "starting", lastHeartbeat = null, lastError = null, registeredEndpoint = null;
   let wake;
   const sleep = (ms) => new Promise((resolve) => {
@@ -91,7 +94,7 @@ async function runDaemon({ serve = startServer, tunnelFactory = startTunnel, req
     if (watch.includes("calls")) calls.start();
     else calls.stop();
   };
-  const shutdown = () => { stopping = true; wake?.(); calls.stop(); tunnel?.child.kill(); server?.closeAllConnections?.(); server?.close(); awake?.stop(); lid?.stop(); };
+  const shutdown = () => { stopping = true; wake?.(); calls.stop(); tunnel?.child.kill(); server?.closeAllConnections?.(); server?.close(); awake?.stop(); lid?.stop(); waiting?.stop(); };
   if (signal?.aborted) stopping = true;
   signal?.addEventListener("abort", shutdown, { once: true });
   process.on("SIGINT", shutdown);
@@ -129,6 +132,8 @@ async function runDaemon({ serve = startServer, tunnelFactory = startTunnel, req
     // A fresh per-process secret revokes any old tunnel immediately after restart.
     const token = crypto.randomBytes(32).toString("base64url");
     server = await serve({ port: 0, token });
+    // Messages kept for a working session go out even while shapesSI can't be reached.
+    waiting = waitingFactory();
     awake = awakeFactory({ enabled: config.keep_awake !== false });
     // Staying awake includes a closed laptop lid. Turning keep-awake off puts
     // back whatever Bridge changed earlier.

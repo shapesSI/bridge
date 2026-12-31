@@ -73,7 +73,7 @@ const CAPABILITIES = {
   agent_status: "wait for a local agent task and collect its result",
   agent_cancel: "stop a local agent task",
   agent_jobs: "list recent local agent tasks to find a job_id again",
-  agent_send: "send a follow-up message to a Claude Code session or Codex thread a chat started",
+  agent_send: "send a follow-up message to a Claude Code session or Codex thread a chat started; while it works the message waits its turn",
   agent_session: "status of a Claude Code session or Codex thread a chat started, and whether it is open elsewhere",
   agent_read: "recent messages of a Claude Code session or Codex thread a chat started, including the person's own",
   agent_session_stop: "stop the running turn of a Claude Code session or Codex thread a chat started",
@@ -271,6 +271,8 @@ function startServer({ port, token, computerControl = createComputerControl(), p
         // Personal agents take the person's chat images, and write wherever the
         // person points them (no worktree rule).
         agent_images: true, agent_any_folder: true,
+        // A message to a working session waits for it instead of being refused.
+        session_queue: true,
         ...runtimeCapabilities(), computer_control: computerControl.available(),
         computer_app_control: Boolean(computerControl.appControlAvailable?.()),
         computer_brief_activation: Boolean(computerControl.briefActivationAvailable?.()),

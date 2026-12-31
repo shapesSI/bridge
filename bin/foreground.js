@@ -12,6 +12,7 @@
 const crypto = require("node:crypto");
 const net = require("node:net");
 const { startServer } = require("../src/server");
+const { keepWaitingMessages } = require("../src/codex");
 const { startTunnel } = require("../src/tunnel");
 
 const MARKER = "BRIDGE";
@@ -56,6 +57,7 @@ async function main() {
   const port = (await findOpenPort(8078)) || (await findOpenPort(0));
 
   const server = await startServer({ port, token });
+  keepWaitingMessages();
   const actualPort = server.address().port;
   log(`bridge listening on 127.0.0.1:${actualPort}`);
 
