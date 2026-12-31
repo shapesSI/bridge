@@ -28,6 +28,7 @@
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
+const { cleanWords } = require("./clean-words");
 
 const FLUSH_MS = 100;
 const MAX_FILE = 4 * 1024 * 1024; // Then it starts over with its last steps.
@@ -166,6 +167,7 @@ function read(directory, agent, id, after) {
 function commandName(command) {
   let text = Array.isArray(command) ? command.join(" ") : String(command || "");
   text = text.replace(/^\s*(?:\S*[\\/])?(?:ba|z|da)?sh(?:\.exe)?\s+-\w*c\s+['"]?/i, "");
+  text = text.replace(/^\s*(?:(?:export|env)\s+)?(?:[A-Za-z_]\w*=(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s"';&|])*[\s;&|]+)+/, "");
   const token = text.trim().split(/\s+/).find((part) => part && !part.includes("=")) || "";
   const name = path.basename(token.replace(/['"`]/g, ""));
   return /^[A-Za-z0-9._+-]{1,40}$/.test(name) ? `Running ${name}` : "Running a command";
@@ -183,11 +185,20 @@ const WORDS = {
   helper: (step) => (step.title ? [step.title, step.title] : null),
   tool: (step) => (step.title ? [`Using ${step.title}`, `Using ${step.title}`] : null),
 };
+// The feed cuts long ones, maybe within a secret: the last word goes with it.
+const clean = (text, limit) => cleanWords(text.length > limit ? text.replace(/\S*…$/, "…") : text);
+const wordsOf = (step) => WORDS[step.kind](step)?.map((text) => start(clean(text, 300), 160)) || null;
+// Once a piece is whole: a secret can arrive in two parts.
+const cleanOf = (piece) => {
+  if (piece.cleaned?.from !== piece.text) piece.cleaned = { from: piece.text, text: clean(piece.text.trim(), MAX_TEXT) };
+  return piece.cleaned.text;
+};
 
 /**
  * One job's work as a chat shows it to everybody in it: what the agent says, as
- * its answer is shown too, and its own steps in a few words. Never a command,
- * output, path or file content, a helper's steps, or an action its owner refused.
+ * its answer is shown too, and its own steps in a few words, both cleaned
+ * (clean-words.js). Never a command, output or file content, a helper's steps,
+ * or an action its owner refused.
  */
 function story() {
   const parts = new Map(), named = new Set(), refused = new Set();
@@ -209,7 +220,7 @@ function story() {
     },
     /** A step in a few words, once it has some, and each time they change. */
     news(id) {
-      const part = parts.get(id), words = part && part.kind !== "text" && WORDS[part.kind](part)?.map((text) => start(text, 160));
+      const part = parts.get(id), words = part && part.kind !== "text" && wordsOf(part);
       if (!words || words.join() === part.told) return null;
       part.told = words.join();
       return words;
@@ -219,19 +230,19 @@ function story() {
       const said = [], steps = [];
       for (const [id, part] of parts) {
         if (part.kind !== "text") {
-          const words = WORDS[part.kind](part);
-          if (words) steps.push({ id, text: start(words[0], 160), done: start(words[1], 160), started_at: part.at,
+          const words = wordsOf(part);
+          if (words) steps.push({ id, text: words[0], done: words[1], started_at: part.at,
             ...(["done", "failed"].includes(part.state) ? { ended_at: part.ended_at, ok: part.state === "done" } : {}) });
-        } else if (part.state !== "running" && part.text?.trim()) said.push({ id, text: part.text.trim(), at: part.at });
+        } else if (part.state !== "running" && part.text?.trim()) said.push({ id, text: part.text.trim(), at: part.at, part });
       }
       const last = steps.at(-1)?.started_at || "";
       while (answer && said.length && said.at(-1).at >= last && answer.includes(said.at(-1).text)) said.pop();
       const kept = [];
       let left = SAID_ALL;
-      for (const piece of said.slice(-SAID).reverse()) {
-        const text = start(piece.text, SAID_TEXT);
+      for (const { id, at, part } of said.slice(-SAID).reverse()) {
+        const text = start(cleanOf(part), SAID_TEXT);
         if ((left -= text.length) < 0) break;
-        kept.unshift({ ...piece, text });
+        kept.unshift({ id, text, at });
       }
       return { said: kept, steps: steps.slice(-SHOWN), step_count: named.size };
     },

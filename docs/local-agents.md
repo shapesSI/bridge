@@ -321,11 +321,22 @@ and the approvals and questions it waits for. `/capabilities` advertises
 **What a chat may show to everybody in it.** `GET /agents/status?job_id=…&steps=1` adds
 `story`: `said`, what the agent wrote on the way (whole pieces, without its answer), and
 `steps`, its last thirty steps in a few words (`text` while one runs, `done` after it, its
-times and `ok`), with their number in `step_count`. It never has a command, output, path,
+times and `ok`), with their number in `step_count`. It never has a command, output,
 file content, a helper's own steps or an action its owner refused. Without `steps=1` a
 status stays as it was, so that a model that asks for one isn't given all this to read.
 A status says `answered: true` while a job has its answer and still waits for something it
 started.
+
+**What is taken out of the words.** What an agent writes, its steps in a few words, its
+answer, what `/agents/read` returns and its errors are cleaned on the computer before they
+leave it, all by `src/clean-words.js`: passwords, keys, tokens, sign-in links with a code in
+them and private keys become `[redacted]`, and the home folder becomes `~`. The whole text is
+cleaned before it is shortened, and a piece only once it is whole, so a value that arrives in
+two parts is still found. File names, commit ids, e-mail addresses and names stay in words and
+answers. A value is found by how it looks or by the name in front of it, not by what a
+sentence means, so an agent shouldn't be asked to write a password into its answer. The
+owner's own feed (`/agents/live`) and approval forms show everything as it is, because they
+go to that person alone.
 
 `GET /agents/session` adds `waiting_messages`. Nothing here calls a model: a message
 is given to the agent once.

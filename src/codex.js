@@ -20,6 +20,7 @@ const { normalizeSessionInput, runtimeSessionInput } = require("./session-input"
 const sessions = require("./agent-sessions");
 const queue = require("./session-queue");
 const live = require("./live-steps");
+const { cleanWords, cleanError } = require("./clean-words");
 const { runClaude } = require("./claude-run");
 
 const MAX_OUTPUT = 64 * 1024;
@@ -62,30 +63,12 @@ const FAILURE_HINTS = [
     (name) => `${name} could not reach its service from this computer. Check the internet connection, then retry.`],
 ];
 
-// Agent-reported errors are short, user-facing messages; stdout/stderr logs
-// stay private. Credentials, long opaque values, home paths and email
-// addresses are removed regardless: the quote can reach a group chat.
-function sanitizeAgentError(text) {
-  if (typeof text !== "string") return "";
-  return text.replace(/\b(?:sk|rk|pk|sess)-[A-Za-z0-9_-]{8,}/g, "[redacted]")
-    // A URL's user:password, up to the last @ before its host.
-    .replace(/\b([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s/@:]*:[^\s/]*@/g, "$1[redacted]@")
-    // An Authorization value whatever its scheme; elsewhere "Basic" needs a credential-shaped value ("Basic plan" stays).
-    .replace(/\b((?:proxy-)?authorization["']?\s*[:=]\s*["']?)((?:basic|bearer|digest|token)\s+)?[^\s"',}]+/gi, "$1$2[redacted]")
-    .replace(/\bBearer\s+\S+/gi, "Bearer [redacted]")
-    .replace(/\b(basic)\s+(?=[A-Za-z0-9+/]*[\d=])[A-Za-z0-9+/]{8,}={0,2}/gi, "$1 [redacted]")
-    .replace(/\b([A-Za-z0-9_-]*(?:token|key|password|passwd|secret))(["']?\s*[:=]\s*["']?)[^\s"',}]+/gi, "$1$2[redacted]")
-    .replace(/(?:\/(?:Users|home)\/|[A-Za-z]:\\Users\\)[^\s/\\"']+/g, "~")
-    .replace(/[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,}\b/g, "[email]")
-    .replace(/[A-Za-z0-9+/_=-]{32,}/g, "[redacted]")
-    .replace(/\s+/g, " ").trim().slice(0, 300);
-}
-
 // Claude result text can be model prose, so it is only classified, never quoted.
 function failureReason({ agent, agentError, exitCode, signal, errorType, funding }) {
   const name = agentName(agent);
   const funded = funding === "shapes_credits";
-  const reported = sanitizeAgentError(agentError);
+  // It is quoted in a short, cleaned form; stdout/stderr logs stay private.
+  const reported = cleanError(agentError);
   if (reported) {
     // Classify the raw text: redaction can remove the words a hint needs.
     const hint = FAILURE_HINTS.find(([, pattern]) => pattern.test(agentError));
@@ -566,7 +549,7 @@ function getStatus(id, expectedAgent) {
       state.finishedAt = new Date().toISOString();
     }
   }
-  const final = readOutput(directory, "result.txt");
+  const final = cleanWords(readOutput(directory, "result.txt"));
   const finalResult = bounded(final, 8000);
   return {
     job_id: id, state: state.status, agent, interactive: state.interactive === true,
@@ -1488,10 +1471,10 @@ function resumeContext(id) {
 // command, or the file's name; never the raw command or full path.
 function deniedSummary(tool, input) {
   const value = input && typeof input === "object" ? input : {};
-  if (typeof value.description === "string" && value.description.trim()) return value.description;
+  if (typeof value.description === "string" && value.description.trim()) return cleanWords(value.description);
   if (tool === "Bash") return live.commandName(value.command);
   const file = value.file_path || value.notebook_path;
-  if (typeof file === "string" && file) return `Editing ${path.basename(file)}`;
+  if (typeof file === "string" && file) return cleanWords(`Editing ${path.basename(file)}`);
   return "";
 }
 
@@ -1499,7 +1482,8 @@ function deniedSummary(tool, input) {
 // agent's own stream (a step it named, a command's program, a file), never its
 // private reasoning. Saved at most every two seconds.
 function activityLine(value) {
-  const short = (text, limit = 160) => String(text || "").replace(/\s+/g, " ").trim().slice(0, limit);
+  const short = (text, limit = 160) => cleanWords(String(text || "")).replace(/\s+/g, " ").trim().slice(0, limit);
+  const sentence = (text) => short(cleanWords(text).split(/(?<=[.!?])\s/)[0]);
   const base = (file) => path.basename(String(file || ""));
   if (value?.type === "system" && value.subtype === "task_started") return short(value.description);
   // API errors the CLI streams as synthetic assistant messages are not a step.
@@ -1514,13 +1498,13 @@ function activityLine(value) {
         if (block.name === "Task" || block.name === "Agent") return short(input.description || "Working on a subtask");
         return short(`Using ${block.name}`);
       }
-      if (block?.type === "text" && block.text?.trim()) return short(block.text.split(/(?<=[.!?])\s/)[0]);
+      if (block?.type === "text" && block.text?.trim()) return sentence(block.text);
     }
   }
   const item = value?.item;
   if (value?.type === "item.started" && item?.type === "command_execution") return live.commandName(item.command);
   if (value?.type === "item.started" && item?.type === "file_change") return "Editing files";
-  if (value?.type === "item.completed" && item?.type === "agent_message" && item.text?.trim()) return short(item.text.split(/(?<=[.!?])\s/)[0]);
+  if (value?.type === "item.completed" && item?.type === "agent_message" && item.text?.trim()) return sentence(item.text);
   return "";
 }
 

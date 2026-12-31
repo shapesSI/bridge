@@ -18,6 +18,7 @@ const path = require("node:path");
 const { agentEnvironment } = require("./login-shell-env");
 const { spawnOwned, signalOwned } = require("./owned-process");
 const { closeProcessGroup } = require("./process-close");
+const { cleanWords } = require("./clean-words");
 
 // Claude Code session ids are UUIDv4 and Codex thread ids UUIDv7; both are
 // stored and compared in canonical lowercase.
@@ -46,9 +47,10 @@ function sessionScope(value) {
 }
 
 // Shown in the person's own session lists, so: one line, no control
-// characters, bounded. An empty title falls back to the task's first line.
+// characters, bounded, and as clean as what a chat shows. An empty title falls
+// back to the task's first line.
 function sessionTitle(title, prompt) {
-  const clean = (value) => (typeof value === "string" ? value : "")
+  const clean = (value) => cleanWords(value)
     .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").replace(/\s+/g, " ").trim();
   let text = clean(title) || clean(String(prompt || "").split("\n").find((line) => line.trim()) || "");
   if (text.length > MAX_TITLE) text = `${text.slice(0, MAX_TITLE - 1).trimEnd()}…`;
@@ -152,7 +154,7 @@ function claudeTranscriptFile(id, cwd, directory = claudeProjectsDirectory()) {
 }
 
 function bounded(text) {
-  const clean = String(text || "").trim();
+  const clean = cleanWords(String(text || "")).trim();
   return clean.length > MAX_MESSAGE_TEXT ? { text: `${clean.slice(0, MAX_MESSAGE_TEXT)}…`, truncated: true } : { text: clean, truncated: false };
 }
 
@@ -271,7 +273,7 @@ async function codexThreadMessages(executable, id, { cwd, limit }) {
     messages: messages.slice(-limit), truncated: messages.length > limit,
     vendor_status: typeof thread.status?.type === "string" ? thread.status.type : null,
     last_turn_status: typeof last?.status === "string" ? last.status : null,
-    vendor_title: typeof thread.name === "string" && thread.name ? thread.name : null,
+    vendor_title: typeof thread.name === "string" && thread.name ? cleanWords(thread.name) : null,
   };
 }
 
