@@ -1076,7 +1076,7 @@ function moveWaiting(agent, from, to, done) {
     const job = jobId === done ? null : loadJob(jobId);
     if (!job?.state.waiting) continue;
     Object.assign(job.request, { resumeSessionId: to, agentSessionId: to });
-    job.state.agentSessionId = to;
+    Object.assign(job.state, { agentSessionId: to, forkedFrom: from });
     writePrivate(path.join(job.directory, "request.json"), JSON.stringify(job.request));
     queue.add(sessionsDirectory(), agent, to, jobId); // Before its state says so: it is in line all the while.
     saveState(job.directory, job.state);

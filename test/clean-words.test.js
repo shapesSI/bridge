@@ -25,6 +25,7 @@ const SECRETS = [
   ["DB_PASSWORD=abcdefgh", "abcdefgh"], ["export API_KEY='abc def ghij'", "abc def ghij"], ['{"clientSecret": "qwertyuiop"}', "qwertyuiop"], ['{"password":"x\\"y z9"}', "z9"], ["The API key (abc123def456ghi789) works", "abc123def456ghi789"], ["token: abcd-efgh-1234", "efgh"],
   ["Mein Passwort: Fisch-Suppe7", "Fisch-Suppe7"], ["The PIN is 4829.", "4829"], ["Your verification code is 482 913", "482 913"], ["Use device code WXYZ-9876", "WXYZ-9876"],
   ["Backup codes:\n- a1b2-c3d4\n- e5f6-g7h8\n\nKeep them.", "e5f6"], ["Recovery codes: a1b2-c3d4, kfjw-qplz", "kfjw"], ["**Backup codes**\n```\n1234 5678\n8765 4321\n```", "8765"], ["Your recovery codes:\n1. a1b2c3d4e5\n2. f6g7h8i9j0", "f6g7h8i9j0"],
+  ["backup code: 111222 333", "333"], ["login code: Plum7fig&3", "&3"], ["Backup codes: 111222 333, 444555 666", "666"],
   // by the name behind
   ["I used \"abc123\" as the password", "abc123"], ["I entered 482913 as the verification code", "482913"], ["Log in with dana / abc123", "abc123"],
   ["Seed phrase: apple river stone cloud tiger lemon chair bread ocean light green house", "tiger lemon"],

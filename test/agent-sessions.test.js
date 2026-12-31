@@ -224,7 +224,8 @@ test("a message that still waits when the one before it moved to a copy names th
   for (const receipt of sent) {
     assert.notEqual(receipt.agent_session_id, id);
     assert.equal(receipt.forked_from, id);
-    assert.equal((await finished(f.codex, receipt.job_id)).agent_session_id, receipt.agent_session_id);
+    const ended = await finished(f.codex, receipt.job_id);
+    assert.deepEqual([ended.agent_session_id, ended.forked_from], [receipt.agent_session_id, id]); // Who asks only later follows it too.
   }
   assert.equal(sent[0].agent_session_id, sent[1].agent_session_id);
   assert.equal(f.runs().filter((run) => run.args.includes("--fork-session")).length, 1);
