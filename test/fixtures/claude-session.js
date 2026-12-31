@@ -17,6 +17,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // `work:MS` (a turn that long), `command:MS` / `helper:MS` (background work that
 // long), `quiet` (it has nothing to say when that ends), `ask` (an approval),
 // `limit` (the account's usage limit), `forever` (a server that stays on).
+// FAKE_SLOW_EXIT: it doesn't react when it is asked to end.
 // FAKE_NOTES_INSIDE: it takes note of ended work in the turn that runs.
 const FAKE = `
 const fs=require('node:fs');const a=process.argv.slice(2);const env=process.env;
@@ -68,7 +69,7 @@ async function next(){if(busy)return;busy=true;
   while(queue.length||notes.length)await turn(queue.length?queue.shift():notes.shift());
   busy=false;if(ended&&!tasks.size)process.exit(0);}
 const host=a.includes('--permission-prompt-tool');let plain='';
-process.on('SIGTERM',()=>process.exit(143));
+process.on('SIGTERM',()=>{if(!env.FAKE_SLOW_EXIT)process.exit(143);});
 if(host)require('node:readline').createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line);
   if(m.type==='user'){const message={uuid:m.uuid,text:[].concat(m.message.content).map(p=>p.text??p).join('')};queue.push(message);state(message,'queued');next();}
   if(m.type==='control_response'){answered?.();}

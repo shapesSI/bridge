@@ -58,6 +58,23 @@ test("a message sent right after a Stop between two turns still runs", async (t)
   assert.deepEqual([(await finished(f, second.job_id)).state, f.codex.publicStatus(second.job_id).final], ["completed", "answer to do this instead"]);
 });
 
+test("Stop also ends a server when the agent itself is too slow to do it", async (t) => {
+  const f = fixture(t, { FAKE_SLOW_EXIT: "1" });
+  const runs = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const first = await f.start("forever serve the page");
+  await finished(f, first.job_id);
+  const { server } = f.log().find((entry) => entry.server);
+  assert.equal(runs(server), true);
+  f.codex.stopSession({ agentSessionId: first.agent_session_id, sessionScope: SCOPE });
+  await until(() => runs(server), (alive) => !alive, "The server still runs");
+
+  const second = await f.send(first.agent_session_id, "forever serve it again, work:9000 and go on");
+  await until(() => f.log().filter((entry) => entry.server).length, (count) => count === 2);
+  f.codex.cancelJob(second.job_id);
+  assert.equal((await finished(f, second.job_id)).state, "cancelled");
+  await until(() => runs(f.log().filter((entry) => entry.server)[1].server), (alive) => !alive, "The second server still runs");
+});
+
 test("while the person works in a session we still have open, a message waits, and then gets a process that knows all of it", async (t) => {
   const f = fixture(t);
   const first = await f.start("forever serve the page");

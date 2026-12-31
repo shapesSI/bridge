@@ -34,7 +34,7 @@ const { agentEnvironment } = require("./login-shell-env");
 const { spawnOwned, signalOwned } = require("./owned-process");
 const { closeProcessGroup } = require("./process-close");
 const queue = require("./session-queue");
-const { servers } = require("./left-running");
+const { servers, commandsToEnd } = require("./left-running");
 
 // Background work of these kinds is the job's own; anything else (a shell command) isn't.
 const HELPERS = new Set(["local_agent", "remote_agent", "local_workflow"]);
@@ -46,7 +46,8 @@ const EXIT_MS = 3000;
 const LEAVE_MS = Number(process.env.SHAPES_SESSION_LEAVE_MS) || 10000;
 // How long a job that has its answer waits for a command it left running.
 const HOLD_MS = Number(process.env.SHAPES_SESSION_HOLD_MS) || 10 * 60 * 1000;
-const SERVER_LOOKS_MS = [2000, 3000, 10000, 15000, 60000]; // A server can take a moment to start.
+// How long until the next look for a server. One can take a moment to start.
+const nextLook = (looks) => (looks < 10 ? 1000 : looks < 30 ? 3000 : 30000);
 // Its helper or command has ended and Claude Code says nothing about it: then the answer before that was the last one.
 const REPORT_MS = Number(process.env.SHAPES_SESSION_LEAVE_MS) || 10000;
 // Claude Code writes the session's file within a moment of what it streams; what comes later is somebody else's.
@@ -113,7 +114,12 @@ async function runClaude(first, tools) {
   const stop = (status) => {
     if (stopped) return;
     stopped = status;
-    shutdown = closeProcessGroup(child).then((result) => { finishExit?.(result); return result; });
+    shutdown = commandsToEnd(child.pid).catch(() => null).then(async (endCommands) => {
+      const result = await closeProcessGroup(child);
+      await endCommands?.();
+      finishExit?.(result);
+      return result;
+    });
   };
 
   // --- Approvals -----------------------------------------------------------
@@ -336,10 +342,10 @@ async function runClaude(first, tools) {
       return;
     }
     const group = members.filter((job) => job.open);
+    [probes, probeAfter] = [0, 0];
     if (!group.some(waits)) { settle(group); return; }
     holding.push(group);
     group.forEach(save);
-    [probes, probeAfter] = [0, 0];
     settle([]);
   }
 
@@ -517,7 +523,7 @@ async function runClaude(first, tools) {
     if (between() && Date.now() - lastOutput < WRITES_MS) fileSize = sizeNow();
     feed();
     if (!probing && Date.now() >= probeAfter && between() && holding.flat().some((job) => !helpersOf(job) && commandsOf(job))) {
-      probeAfter = Date.now() + SERVER_LOOKS_MS[Math.min(probes++, SERVER_LOOKS_MS.length - 1)];
+      probeAfter = Date.now() + nextLook(probes++);
       probing = lookForServers().catch(() => {}).finally(() => { probing = null; });
     }
     // It is a server, or it takes too long. Or it has ended, and Claude Code has nothing to say about that.

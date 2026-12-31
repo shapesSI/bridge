@@ -269,6 +269,8 @@ A job without `delivery` was started directly. A waiting job is `queued`.
   turn it joined. `/agents/cancel` on a job that only waits for its command ends that
   command and leaves other jobs at work. `/agents/session/stop` between turns ends
   the commands the session left running.
+  Every Stop also ends the commands the agent had running, itself if the agent is too
+  slow to do it.
 - **The Bridge stops or restarts**: waiting messages stay on disk and go out when it
   is back. A message nobody could take for a day ends `not_delivered` instead of
   running out of the blue.
