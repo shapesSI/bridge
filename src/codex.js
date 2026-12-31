@@ -541,11 +541,11 @@ function getStatus(id, expectedAgent) {
   const waits = !TERMINAL.has(state.status) && state.waiting;
   if (waits) {
     // It has all the time its session needs, as long as it is still in line.
-    if (Date.now() - Date.parse(state.createdAt) > 30000
-        && !queue.waiting(sessionsDirectory(), agent, agentSession).some(({ jobId }) => jobId === id)) {
-      // It may have been taken from the line between the two reads.
+    const inLine = (session) => queue.waiting(sessionsDirectory(), agent, session).some(({ jobId }) => jobId === id);
+    if (Date.now() - Date.parse(state.createdAt) > 30000 && !inLine(agentSession)) {
+      // It may have been taken from the line, or have moved to the line of a copy, between the two reads.
       state = loadState(directory);
-      if (state.waiting) Object.assign(state, { status: "failed", errorType: "not_delivered", finishedAt: new Date().toISOString(),
+      if (state.waiting && !TERMINAL.has(state.status) && !inLine(state.agentSessionId)) Object.assign(state, { status: "failed", errorType: "not_delivered", finishedAt: new Date().toISOString(),
         error: "This message was lost before it was delivered, so the agent never saw it. Send it again." });
     }
   } else if (!TERMINAL.has(state.status)) {
@@ -655,7 +655,8 @@ function cancelJob(id, expectedAgent) {
     else {
       writePrivate(path.join(directory, "cancel"), "cancel\n");
       // Stop means stop: what already waits behind this turn doesn't start once it is gone.
-      if (state.agent_session_id) for (const { jobId } of queue.waiting(sessionsDirectory(), state.agent, state.agent_session_id)) takeBack(jobId);
+      // A job that has its answer and only waits for a command holds nobody up.
+      if (state.agent_session_id && state.activity?.text !== BACKGROUND_WAIT) for (const { jobId } of queue.waiting(sessionsDirectory(), state.agent, state.agent_session_id)) takeBack(jobId);
     }
   }
   // Whoever asked for the stop can leave it at that: its end is saved, by the
@@ -710,6 +711,26 @@ function delivered(job, changes = {}) {
   recordTurn(job.state, job.request);
 }
 
+// A message was taken, and the agent did nothing with it: it waits again, before the others.
+function waitAgain(job, reason) {
+  for (const key of ["startedAt", "deliveredAt", "supervisorPid", "agentPid", "joinedJobId", "takenBackLate", "activity", "agentError", "error", "errorType"]) delete job.state[key];
+  Object.assign(job.state, { status: "queued", waiting: { reason } });
+  saveState(job.directory, job.state);
+  queue.add(sessionsDirectory(), job.state.agent, job.state.agentSessionId, job.id, { first: true });
+}
+
+// Who really waits for this session. A process that died between saving a
+// message's state and taking it from the line left it there; it goes now,
+// or everything behind it would wait for good.
+function inLine(agent, agentSessionId) {
+  return queue.waiting(sessionsDirectory(), agent, agentSessionId).filter(({ jobId }) => {
+    const state = loadJob(jobId)?.state;
+    if (state?.waiting && !TERMINAL.has(state.status)) return true;
+    queue.remove(sessionsDirectory(), agent, agentSessionId, jobId);
+    return false;
+  });
+}
+
 function recordTurn(state, request) {
   try {
     saveSessionRecord({ agent: state.agent, id: state.agentSessionId, scope: request.sessionScope, cwd: request.cwd, sandbox: request.sandbox,
@@ -735,6 +756,19 @@ function holdUntil(agent, agentSessionId, time) {
       job.state.waiting = { ...job.state.waiting, reason: "usage_limit", until: new Date(time).toISOString() };
       saveState(job.directory, job.state);
     } else withdraw(job, "failed", `The ${agentName(agent)} account on this computer hit a usage or rate limit, so this message was not delivered. Wait for it to reset or check its plan, then send it again.`);
+    queue.unlock(file);
+  }
+}
+
+// The person writes again before that time: perhaps the account works again, so
+// what was held is tried now. If it doesn't, the limit holds it as before.
+function tryHeld(agent, agentSessionId) {
+  if (queue.host(sessionsDirectory(), agent, agentSessionId)) return;
+  for (const { jobId } of inLine(agent, agentSessionId)) {
+    const job = loadJob(jobId), file = path.join(jobDir(jobId), "supervisor.lock");
+    if (!job?.state.waiting?.until || !queue.lock(file)) continue;
+    job.state.waiting = { reason: "working" };
+    saveState(job.directory, job.state);
     queue.unlock(file);
   }
 }
@@ -815,11 +849,6 @@ async function othersInSession(id, executable, pid) {
   return others.length ? (others.every((entry) => entry.status === "idle") ? "idle" : "busy") : null;
 }
 
-function sessionFileSize(id, cwd) {
-  const file = sessions.claudeTranscriptFile(id, cwd);
-  try { return file ? fs.statSync(file).size : null; } catch { return null; }
-}
-
 // What waits says why: the person works in the session in their own app.
 function waitElsewhere(agent, agentSessionId) {
   for (const { jobId } of queue.waiting(sessionsDirectory(), agent, agentSessionId)) {
@@ -856,7 +885,10 @@ async function sendTurn({ agentSessionId, sessionScope, prompt, requestKey, sand
       interactive: fresh.agent === "codex", requestKey, sessionScope, images };
     const wait = async (waiting, how) => {
       const receipt = await startJob({ ...common, ...how, resumeSessionId: fresh.agent_session_id, waiting });
-      if (!receipt.deduplicated) await startWaiting(fresh.agent, fresh.agent_session_id);
+      if (!receipt.deduplicated) {
+        tryHeld(fresh.agent, fresh.agent_session_id);
+        await startWaiting(fresh.agent, fresh.agent_session_id);
+      }
       return continued(receipt);
     };
     // Working, or its process is still open for a command it left running, or
@@ -865,7 +897,7 @@ async function sendTurn({ agentSessionId, sessionScope, prompt, requestKey, sand
       const previous = lastTurn(fresh);
       const working = previous && !TERMINAL.has(previous.state);
       return (working || queue.host(sessionsDirectory(), fresh.agent, fresh.agent_session_id)
-        || queue.waiting(sessionsDirectory(), fresh.agent, fresh.agent_session_id).length)
+        || inLine(fresh.agent, fresh.agent_session_id).length)
         && { reason: "working", ...(working ? { behind: previous.job_id } : {}) };
     };
     // The agent that works right now needs no check of its version and sign-in, which can take seconds.
@@ -929,7 +961,7 @@ function sentBefore(requestKey, record, prompt) {
 // from several places: the session's and the job's locks let one through.
 async function startWaiting(agent, agentSessionId) {
   const directory = sessionsDirectory();
-  const [first] = queue.waiting(directory, agent, agentSessionId);
+  const [first] = inLine(agent, agentSessionId);
   if (!first || queue.host(directory, agent, agentSessionId)) return;
   const job = loadJob(first.jobId);
   if (job?.state.waiting && Date.parse(job.state.waiting.until || 0) > Date.now()) return;
@@ -981,9 +1013,9 @@ function keepWaitingMessages({ firstMs = 3000, everyMs = 30000 } = {}) {
 // The next waiting message this process may run, now that it has the session to
 // itself; null when there is none, or when it is not its time yet.
 async function nextWaiting(agent, agentSessionId) {
-  for (const { jobId } of queue.waiting(sessionsDirectory(), agent, agentSessionId)) {
+  for (const { jobId } of inLine(agent, agentSessionId)) {
     const job = loadJob(jobId);
-    if (!job?.state.waiting) { queue.remove(sessionsDirectory(), agent, agentSessionId, jobId); continue; }
+    if (!job?.state.waiting) continue;
     if (Date.parse(job.state.waiting.until || 0) > Date.now()) return null;
     if (!queue.lock(path.join(job.directory, "supervisor.lock"))) return null;
     const ready = await readyToRun(loadJob(jobId));
@@ -1051,7 +1083,9 @@ function moveWaiting(agent, from, to, done) {
     Object.assign(job.request, { resumeSessionId: to, agentSessionId: to });
     job.state.agentSessionId = to;
     writePrivate(path.join(job.directory, "request.json"), JSON.stringify(job.request));
+    queue.add(sessionsDirectory(), agent, to, jobId); // Before its state says so: it is in line all the while.
     saveState(job.directory, job.state);
+    queue.remove(sessionsDirectory(), agent, from, jobId);
   }
   queue.move(sessionsDirectory(), agent, from, to);
 }
@@ -1116,7 +1150,11 @@ function stopSession({ agentSessionId, sessionScope }) {
     return { agent_session_id: id, ...marker, agent, stopped: Boolean(open) || waiting.length > 0, state: "idle",
       ...(turn ? { job_id: turn.job_id } : {}) };
   }
-  const cancelled = cancelJob(turn.job_id, agent);
+  // The message that shares another one's turn doesn't end that turn; Stop for the session does, with all the session still runs.
+  const joined = turn.joined_job_id && loadJob(turn.joined_job_id);
+  for (const { jobId } of queue.waiting(sessionsDirectory(), agent, id)) takeBack(jobId);
+  const cancelled = cancelJob(joined && !TERMINAL.has(joined.state.status) ? joined.id : turn.job_id, agent);
+  queue.askToEnd(sessionsDirectory(), agent, id);
   return { agent_session_id: id, ...marker, agent, stopped: cancelled.cancel_requested === true,
     job_id: turn.job_id, state: cancelled.state, cancel_requested: cancelled.cancel_requested };
 }
@@ -1210,6 +1248,7 @@ async function superviseInteractive({ id: ownId, directory, state, request }) {
     if (!job?.state.waiting || job.request.sandbox !== request.sandbox || Date.parse(job.state.waiting.until || 0) > Date.now()) return;
     const lock = path.join(job.directory, "supervisor.lock");
     if (!queue.lock(lock)) return;
+    if (fs.existsSync(path.join(job.directory, "cancel"))) { withdraw(job, "cancelled"); queue.unlock(lock); return; } // Taken back meanwhile.
     try {
       await session.steer(job.request.images?.length ? agentImages.codexInput(job.request.prompt, job.request.images) : job.request.prompt);
       joined.push(job);
@@ -1549,8 +1588,8 @@ async function supervise(id) {
   } finally { if (held) queue.close(sessionsDirectory(), agent, held); }
 }
 
-const CLAUDE_RUN = { readOutput, writePrivate, saveState, noteActivity, deniedSummary, failureReason, bindSession, delivered, withdraw, holdUntil, currentTurn,
-  stopAsked, waitElsewhere, othersInSession, sessionFileSize, live, sessionsDirectory, loadJob, BRIDGE_STOPPED, MAX_OUTPUT, BACKGROUND_WAIT, BACKGROUND_WAIT_NOTE_MS, FAILURE_HINTS };
+const CLAUDE_RUN = { readOutput, writePrivate, saveState, noteActivity, deniedSummary, failureReason, bindSession, delivered, withdraw, waitAgain, inLine, holdUntil, currentTurn,
+  stopAsked, waitElsewhere, othersInSession, findSessionFile: sessions.claudeTranscriptFile, live, sessionsDirectory, loadJob, BRIDGE_STOPPED, MAX_OUTPUT, BACKGROUND_WAIT, BACKGROUND_WAIT_NOTE_MS, FAILURE_HINTS };
 
 // Runs one job. `ended`: its process is gone and the Bridge wasn't stopped, so another may follow.
 function runJob(job) {

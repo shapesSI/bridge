@@ -264,19 +264,24 @@ A job without `delivery` was started directly. A waiting job is `queued`.
   stays on and the job is `completed`. So is a job whose command runs for more than
   ten minutes; it is `resumed` when that ends. On Windows servers aren't recognized,
   so there a job with a server ends after those ten minutes.
-- **Stop** (`/agents/cancel` on the running job, or `/agents/session/stop`) ends the
-  turn and takes back what waited at that moment. `/agents/cancel` on a waiting job
-  takes back only that message; one the agent takes in that very moment stays in the
-  turn it joined. `/agents/cancel` on a job that only waits for its command ends that
-  command and leaves other jobs at work. `/agents/session/stop` between turns ends
-  the commands the session left running.
-  Every Stop also ends the commands the agent had running, itself if the agent is too
-  slow to do it.
+- **Stop** (`/agents/cancel` on the running job) ends that turn, with every message
+  the turn answers, and takes back what waited at that moment. Another job that still
+  waits for its own command or helper goes on, in the same process. `/agents/cancel`
+  on a waiting job takes back only that message; if a running turn takes it in that
+  very moment, it stays in the turn it joined. `/agents/cancel` on a job that only
+  waits for its command ends that command and leaves other jobs and waiting messages
+  alone. `/agents/session/stop` ends everything the session runs and takes back all
+  that waits, also between turns, when only a command it left running is there.
+  Every Stop also ends the commands the stopped turn had running, itself if the agent
+  is too slow to do it.
 - **The Bridge stops or restarts**: waiting messages stay on disk and go out when it
   is back. A message nobody could take for a day ends `not_delivered` instead of
   running out of the blue.
 - **Usage limit**: what waits is kept until the reset time Claude Code names, and
-  otherwise ends `not_delivered` with the reason.
+  then goes out in its order. A new message is a reason to try at once: perhaps the
+  account works again. If it doesn't, all of them wait on, so a job can go from
+  `running` back to `queued` with `delivery: "waiting"`. Without a known reset time
+  within a day they end as `not_delivered`.
 - **Two programs never write one session.** While the person works in it in the
   Claude app or a terminal, messages wait. Once it is only open there, they go on in
   a copy with the same history (`forked_from`, `model_note`); once it is closed, in

@@ -74,6 +74,28 @@ test("Stop for a job that only waits leaves the others at work", async (t) => {
   assert.deepEqual([(await finished(f, second.job_id)).final, f.codex.publicStatus(first.job_id).state], ["answer to work:1200 fix the header", "cancelled"]);
 });
 
+test("Stop for a message ends its turn, not the test run another one waits for", async (t) => {
+  const f = fixture(t);
+  const first = await f.start("command:3000 run the tests");
+  await reaches(f, first.job_id, (status) => status.activity?.text === "Waiting on a command it left running");
+  const second = await f.send(first.agent_session_id, "work:9000 quick question");
+  await working(f, second.job_id);
+  f.codex.cancelJob(second.job_id);
+  assert.equal((await finished(f, second.job_id)).state, "cancelled");
+  assert.equal(f.codex.publicStatus(first.job_id).state, "running");
+
+  // The same for a question that is stopped instead of answered.
+  const third = await f.send(first.agent_session_id, "ask to push");
+  const { pending_requests: [question] } = await reaches(f, third.job_id, (status) => status.pending_requests?.length);
+  f.codex.respondJob(third.job_id, question.id, { decision: "cancel" });
+  assert.equal((await finished(f, third.job_id)).state, "cancelled");
+
+  const fourth = await f.send(first.agent_session_id, "and now");
+  assert.equal((await finished(f, fourth.job_id)).final, "answer to and now");
+  assert.equal((await finished(f, first.job_id)).final, "command ended");
+  assert.deepEqual([f.processes().length, f.log().filter((line) => line.interrupted).length], [1, 2]);
+});
+
 test("an empty result after a good answer changes nothing", async (t) => {
   const f = fixture(t);
   const first = await f.start("command:400 quiet run the tests");
