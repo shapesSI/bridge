@@ -80,7 +80,7 @@ async function runClaude(first, tools) {
   const jobs = [first]; // In the order Claude Code got them.
   let turn = [first]; // The jobs whose message the running turn answers.
   let tasks = new Map(); // What runs in the background: id -> { helper, job }.
-  let reported = []; // Jobs whose background work ended, until Claude Code goes on about it.
+  let reported = [], reportedAt = 0; // Jobs whose background work ended, until Claude Code goes on about it.
   let reportsMessages = false, turnsDone = 0;
   // Jobs that share an answer stay together: in the turn, while helpers work, and at the end.
   let holding = []; // Groups of jobs that have an answer, but wait for a helper or a command.
@@ -115,7 +115,9 @@ async function runClaude(first, tools) {
   // Finished jobs with a command that isn't a server: its end is news.
   const unfinished = (sure) => jobs.filter((job) => job.begun && !job.open && !job.dropped
     && [...tasks.values()].some((task) => task.job === job && !task.helper && (sure ? task.server === false : !task.server)));
-  const free = () => between() && !openJobs().length && !unfinished(true).some((job) => Date.now() < (job.answeredAt || 0) + LONG_MS);
+  // A command that just ended is news Claude Code still has to tell.
+  const news = () => reported.length > 0 && Date.now() - reportedAt < REPORT_MS;
+  const free = () => between() && !openJobs().length && !news() && !unfinished(true).some((job) => Date.now() < (job.answeredAt || 0) + LONG_MS);
   // When the usage limit is over, if that is known and soon enough to wait for.
   const limitEnds = () => (limitResetsAt > Date.now() - 60000 && limitResetsAt - Date.now() < DAY_MS ? limitResetsAt + 60000 : null);
   const attempt = (work) => { try { work(); } catch { /* A full disk, say. The next look tries again. */ } };
@@ -432,7 +434,7 @@ async function runClaude(first, tools) {
       now.set(item.task_id, tasks.get(item.task_id)
         || { helper: HELPERS.has(item.task_type), job: turn[0] || openJobs()[0] || jobs.filter((job) => job.begun).at(-1) });
     }
-    for (const [id, { job }] of tasks) if (!now.has(id) && job && !job.dropped && !reported.includes(job)) reported.push(job);
+    for (const [id, { job }] of tasks) if (!now.has(id) && job && !job.dropped && !reported.includes(job)) { reported.push(job); reportedAt = Date.now(); }
     tasks = now;
     // A finished job still says how many of its commands run.
     for (const job of jobs) {

@@ -43,7 +43,7 @@ const queue=[],notes=[],tasks=new Map();let busy=false,ended=false,interrupted=f
 const list=()=>out({type:'system',subtype:'background_tasks_changed',tasks:[...tasks].map(([task_id,task_type])=>({task_id,task_type,description:'x'}))});
 const result=(text,more)=>out({type:'result',subtype:'success',is_error:false,result:text,session_id:id,...more});
 function background(kind,ms,quiet){const task='t'+(++n);tasks.set(task,kind);list();
-  if(ms!==null)setTimeout(()=>{tasks.delete(task);list();notes.push(quiet?'':(kind==='local_agent'?'helper report':'command ended'));next();},ms);}
+  if(ms!==null)setTimeout(async()=>{tasks.delete(task);list();await sleep(Number(process.env.FAKE_NEWS_MS)||0);notes.push(quiet?'':(kind==='local_agent'?'helper report':'command ended'));next();},ms);}
 function take(m,texts){state(m,'started');log({took:m.text,pid:process.pid});texts.push(m.text);}
 async function turn(first){
   const texts=[];if(typeof first!=='string')take(first,texts);
