@@ -295,7 +295,7 @@ function publicStatus(id, expectedAgent) {
 }
 
 async function startJob({ promptFile, prompt: suppliedPrompt, input: suppliedInput, deliveredInputContext, cwd, sandbox = "read-only", timeoutSeconds, agent = "codex", interactive = false, requestKey, builtIn, resumeThreadId, usageBaseline,
-  sessionScope, title, startedBy, resumeSessionId, forkFromSessionId, preselected, images: suppliedImages, waiting }) {
+  sessionScope, title, startedBy, resumeSessionId, forkFromSessionId, preselected, like, images: suppliedImages, waiting }) {
   if (!["read-only", "workspace-write"].includes(sandbox)) throw new Error("Unsupported sandbox.");
   // Already validated by the route; normalized again for direct callers.
   const images = Array.isArray(suppliedImages) && suppliedImages.every((image) => Buffer.isBuffer(image?.bytes))
@@ -356,18 +356,22 @@ async function startJob({ promptFile, prompt: suppliedPrompt, input: suppliedInp
     const runtime = bundledRuntime();
     if (!runtime.available) throw new Error("The built-in runtime is unavailable. Update shapesSI on this computer.");
     selected = { ...runtime, id: "codex" };
+  } else if (like) {
+    // Another message for an agent that already runs this session.
+    selected = { id: like.agent, executable: like.executable, hostPrompts: like.claudeHost === true, nameFlag: like.nameFlag === true,
+      ...(like.personalProfile ? { transport: "bundled_personal", profile: like.personalProfile, version: bundledRuntime().version } : {}) };
   } else selected = preselected || await selectAgent(agent, cwd);
   agent = selected.id;
   // Session Codex threads always use the app-server: `codex exec` threads are
   // left out of the Codex app's thread list and can't be continued here.
   interactive = (interactive || selected.transport === "bundled_personal" || Boolean(sessionScope)) && agent === "codex";
-  if (interactive && !builtIn) await verifyInteractiveCodex(selected, cwd);
+  if (interactive && !builtIn && !like) await verifyInteractiveCodex(selected, cwd);
   // Claude Code write runs ask the person through this Bridge instead of
   // skipping permissions, in the person's own permission mode; read-only runs
   // (only when the person asked for no changes) stay limited to read-only tools.
   const claudeHost = agent === "claude" && sandbox === "workspace-write" && selected.hostPrompts === true;
   // Every Claude Code write run uses the person's own mode, with or without host prompts.
-  const permissionMode = agent === "claude" && sandbox === "workspace-write"
+  const permissionMode = like ? like.permissionMode : agent === "claude" && sandbox === "workspace-write"
     ? claudePermissionMode(cwd, { autoMode: selected.autoMode }) : undefined;
   if (claudeHost) interactive = true;
   const executable = selected.executable;
@@ -545,7 +549,8 @@ function getStatus(id, expectedAgent) {
   } else if (!TERMINAL.has(state.status)) {
     let lost = false;
     if (state.supervisorPid) {
-      lost = !alive(state.supervisorPid) && (state.startedAt
+      const gone = !alive(state.supervisorPid) || queue.beforeStart(Date.parse(state.startedAt || state.deliveredAt || state.createdAt));
+      lost = gone && (state.startedAt
         ? "The local job runner stopped before the agent reported a result, for example because the bridge restarted or the computer shut down. The task may have made partial changes; review them before starting it again."
         : "The local job runner stopped before the task began, so it did not run. Start it again.");
     } else if (Date.now() - Date.parse(state.createdAt) > 30000) {
@@ -641,6 +646,7 @@ function cancelJob(id, expectedAgent) {
   const directory = jobDir(id);
   const state = getStatus(id, expectedAgent);
   if (!TERMINAL.has(state.state)) {
+    if (state.joined_job_id && loadState(directory).takenBackLate) return { job_id: id, state: state.state, agent: state.agent, cancel_requested: false };
     if (state.delivery === "waiting") takeBack(id);
     else {
       writePrivate(path.join(directory, "cancel"), "cancel\n");
@@ -655,11 +661,27 @@ function cancelJob(id, expectedAgent) {
 // to the agent's own queue is taken back there by the process that did it.
 function takeBack(id) {
   const directory = jobDir(id), file = path.join(directory, "supervisor.lock");
-  writePrivate(path.join(directory, "cancel"), "cancel\n");
+  writePrivate(path.join(directory, "cancel"), TAKE_BACK);
   if (!queue.lock(file)) return;
   const job = loadJob(id);
   if (job?.state.waiting) withdraw(job, "cancelled");
   queue.unlock(file);
+}
+
+const TAKE_BACK = "take back\n";
+
+// Whether this job's turn has to stop. A message can be taken back in the very
+// moment the agent takes it into a turn it shares with others. Then it is too
+// late: ending that turn would end the others' work too.
+function stopAsked(job) {
+  const file = path.join(job.directory, "cancel");
+  let word;
+  try { word = fs.readFileSync(file, "utf8"); } catch (error) { if (error.code === "ENOENT") return false; throw error; }
+  if (word !== TAKE_BACK || !job.state.joinedJobId) return true;
+  job.state.takenBackLate = true;
+  saveState(job.directory, job.state);
+  fs.rmSync(file, { force: true });
+  return false;
 }
 
 // The end of a message that never reached the agent.
@@ -763,11 +785,44 @@ async function withSessionLock(id, work) {
 // that's gone) no longer holds it.
 const HOLDER_ENDED = new Set(["done", "completed", "finished", "stopped", "exited", "failed", "errored", "killed", "crashed", "dead"]);
 
+async function claudeEntries(executable, id) {
+  const active = await sessions.claudeActiveSessions(executable);
+  return active && active.filter((entry) => entry.session_id === id
+    && !HOLDER_ENDED.has(entry.status) && !(Number.isInteger(entry.pid) && !alive(entry.pid)));
+}
+
 async function claudeHolder(record) {
-  const active = await sessions.claudeActiveSessions(await sessionExecutable(record));
-  if (!active) return null;
-  return active.find((entry) => entry.session_id === record.agent_session_id
-    && !HOLDER_ENDED.has(entry.status) && !(Number.isInteger(entry.pid) && !alive(entry.pid))) || false;
+  const entries = await claudeEntries(await sessionExecutable(record), record.agent_session_id);
+  return entries && (entries[0] || false);
+}
+
+// The same question while this Bridge's own process has the session open: "busy"
+// or "idle" when somebody else has it too, null when nobody has. Ours is listed
+// under its process id, or, behind a launcher (Windows), under one we don't know.
+async function othersInSession(id, executable, pid) {
+  const entries = (await claudeEntries(executable, id) || []).sort((a, b) => (b.status === "idle") - (a.status === "idle"));
+  const own = Math.max(0, entries.findIndex((entry) => entry.pid === pid));
+  const others = entries.filter((entry, index) => index !== own);
+  return others.length ? (others.every((entry) => entry.status === "idle") ? "idle" : "busy") : null;
+}
+
+function sessionFileSize(id, cwd) {
+  const file = sessions.claudeTranscriptFile(id, cwd);
+  try { return file ? fs.statSync(file).size : null; } catch { return null; }
+}
+
+// What waits says why: the person works in the session in their own app.
+function waitElsewhere(agent, agentSessionId) {
+  for (const { jobId } of queue.waiting(sessionsDirectory(), agent, agentSessionId)) {
+    const file = path.join(jobDir(jobId), "supervisor.lock");
+    if (!queue.lock(file)) continue;
+    const job = loadJob(jobId);
+    if (job?.state.waiting && !TERMINAL.has(job.state.status) && job.state.waiting.reason !== "open_elsewhere") {
+      job.state.waiting = { reason: "open_elsewhere" };
+      saveState(job.directory, job.state);
+    }
+    queue.unlock(file);
+  }
 }
 
 async function claudeOpenElsewhere(record) {
@@ -788,22 +843,32 @@ async function sendTurn({ agentSessionId, sessionScope, prompt, requestKey, sand
     if (fresh.agent_session_id !== id) return withSessionLock(fresh.agent_session_id, () => turn(fresh.agent_session_id));
     const repeated = sentBefore(requestKey, fresh, prompt);
     if (repeated) return continued({ ...repeated, deduplicated: true });
-    const selected = await selectAgent(fresh.agent, fresh.cwd);
     const common = { prompt, cwd: fresh.cwd, sandbox: sandbox || fresh.sandbox, agent: fresh.agent,
-      interactive: fresh.agent === "codex", requestKey, sessionScope, preselected: selected, images };
-    const wait = async (waiting) => {
-      const receipt = await startJob({ ...common, resumeSessionId: fresh.agent_session_id, waiting });
+      interactive: fresh.agent === "codex", requestKey, sessionScope, images };
+    const wait = async (waiting, how) => {
+      const receipt = await startJob({ ...common, ...how, resumeSessionId: fresh.agent_session_id, waiting });
       if (!receipt.deduplicated) await startWaiting(fresh.agent, fresh.agent_session_id);
       return continued(receipt);
     };
     // Working, or its process is still open for a command it left running, or
     // other messages came first: this one takes its place behind them.
-    const previous = lastTurn(fresh);
-    const working = previous && !TERMINAL.has(previous.state);
-    if (working || queue.host(sessionsDirectory(), fresh.agent, fresh.agent_session_id)
-        || queue.waiting(sessionsDirectory(), fresh.agent, fresh.agent_session_id).length) {
-      return wait({ reason: "working", ...(working ? { behind: previous.job_id } : {}) });
-    }
+    const inFront = () => {
+      const previous = lastTurn(fresh);
+      const working = previous && !TERMINAL.has(previous.state);
+      return (working || queue.host(sessionsDirectory(), fresh.agent, fresh.agent_session_id)
+        || queue.waiting(sessionsDirectory(), fresh.agent, fresh.agent_session_id).length)
+        && { reason: "working", ...(working ? { behind: previous.job_id } : {}) };
+    };
+    // The agent that works right now needs no check of its version and sign-in, which can take seconds.
+    const like = inFront() && runningLike(fresh, common.sandbox);
+    if (like) return wait(inFront() || { reason: "working" }, { like });
+    const selected = await selectAgent(fresh.agent, fresh.cwd);
+    common.preselected = selected;
+    // Things go on during that check: the session can have moved to a copy, or work again.
+    const now = latestFork(scopedRecord(id, sessionScope), sessionScope).agent_session_id;
+    if (now !== id) return withSessionLock(now, () => turn(now));
+    const front = inFront();
+    if (front) return wait(front);
     // Open in the Claude app or a terminal: two processes must never write one
     // session. An idle holder keeps its copy and this turn continues in a fork
     // with the same history; while a working one works, the message waits.
@@ -829,6 +894,13 @@ async function sendTurn({ agentSessionId, sessionScope, prompt, requestKey, sand
 }
 const DELIVERY_LOOK_MS = 1500;
 
+// How the session's last run was started, for a message that wants the same access.
+function runningLike(record, sandbox) {
+  const job = UUID.test(record.last_job_id || "") && loadJob(record.last_job_id);
+  try { return job && job.request.sandbox === sandbox && job.request.agent === record.agent && fs.statSync(job.request.executable).isFile() ? job.request : null; }
+  catch { return null; }
+}
+
 // A retry of a message that is waiting, running or done returns it, also when
 // it ran in a copy of the session meanwhile.
 function sentBefore(requestKey, record, prompt) {
@@ -853,9 +925,16 @@ async function startWaiting(agent, agentSessionId) {
   const job = loadJob(first.jobId);
   if (job?.state.waiting && Date.parse(job.state.waiting.until || 0) > Date.now()) return;
   const record = sessions.readRecord(directory, agent, agentSessionId);
+  // It went on in a copy just as this message came: the message belongs there.
+  const copy = record?.forked_to && sessions.readRecord(directory, agent, record.forked_to);
+  if (copy?.scope === record?.scope && copy) {
+    moveWaiting(agent, agentSessionId, copy.agent_session_id);
+    await startWaiting(agent, copy.agent_session_id);
+    return;
+  }
   const last = record && lastTurn(record);
-  // Also a turn that is just starting, or one an older Bridge still runs.
-  if (last && (!TERMINAL.has(last.state) || mayStillRun(last.job_id))) return;
+  // Also a turn that is just starting, or one an older Bridge still runs. A message that waits itself is neither.
+  if (last && last.delivery !== "waiting" && (!TERMINAL.has(last.state) || mayStillRun(last.job_id))) return;
   if (job?.state.waiting?.reason === "open_elsewhere" && record) {
     const holder = await claudeHolder(record);
     if (holder && holder.status !== "idle") return;
@@ -949,18 +1028,22 @@ function toCopy(job, record) {
     startedBy: record.started_by, jobId: job.id, executable: job.request.executable, forkedFrom: original, sameTurn: true });
   markForked(record, id);
   queue.open(directory, record.agent, id);
-  for (const { jobId } of queue.waiting(directory, record.agent, original)) {
-    const other = jobId === job.id ? job : loadJob(jobId);
-    if (!other) continue;
-    if (other !== job) {
-      Object.assign(other.request, { resumeSessionId: id, agentSessionId: id });
-      Object.assign(other.state, { agentSessionId: id });
-    }
-    writePrivate(path.join(other.directory, "request.json"), JSON.stringify(other.request));
-    saveState(other.directory, other.state);
-  }
-  queue.move(directory, record.agent, original, id);
+  writePrivate(path.join(job.directory, "request.json"), JSON.stringify(job.request));
+  saveState(job.directory, job.state);
+  moveWaiting(record.agent, original, id, job.id);
   queue.close(directory, record.agent, original);
+}
+
+function moveWaiting(agent, from, to, done) {
+  for (const { jobId } of queue.waiting(sessionsDirectory(), agent, from)) {
+    const job = jobId === done ? null : loadJob(jobId);
+    if (!job?.state.waiting) continue;
+    Object.assign(job.request, { resumeSessionId: to, agentSessionId: to });
+    job.state.agentSessionId = to;
+    writePrivate(path.join(job.directory, "request.json"), JSON.stringify(job.request));
+    saveState(job.directory, job.state);
+  }
+  queue.move(sessionsDirectory(), agent, from, to);
 }
 
 async function sessionStatus({ agentSessionId, sessionScope }) {
@@ -1193,7 +1276,7 @@ async function superviseInteractive({ id: ownId, directory, state, request }) {
     process.once("SIGTERM", onSignal);
     process.once("SIGINT", onSignal);
     poll = setInterval(() => {
-      if ([{ directory }, ...joined].some((job) => fs.existsSync(path.join(job.directory, "cancel")))) { stop("cancelled"); return; }
+      if ([{ directory, state }, ...joined].some(stopAsked)) { stop("cancelled"); return; }
       if (stopped) return;
       steering ||= steer().finally(() => { steering = null; });
       for (const [id, value] of pending) {
@@ -1416,7 +1499,8 @@ async function supervise(id) {
     }
     while (job) {
       held = job.state.agentSessionId || held;
-      if (job.state.waiting) delivered(job);
+      queue.endHandled(sessionsDirectory(), agent, held);
+      if (job.state.waiting) delivered(job, { supervisorPid: process.pid });
       const { ended } = await runJob(job);
       held = job.state.agentSessionId && agent === "codex" ? job.state.agentSessionId : held;
       if (!ended || !held) return;
@@ -1431,7 +1515,7 @@ async function supervise(id) {
 }
 
 const CLAUDE_RUN = { writePrivate, saveState, noteActivity, deniedSummary, failureReason, bindSession, delivered, withdraw, holdUntil, currentTurn,
-  sessionsDirectory, loadJob, BRIDGE_STOPPED, MAX_OUTPUT, BACKGROUND_WAIT, BACKGROUND_WAIT_NOTE_MS, FAILURE_HINTS };
+  stopAsked, waitElsewhere, othersInSession, sessionFileSize, sessionsDirectory, loadJob, BRIDGE_STOPPED, MAX_OUTPUT, BACKGROUND_WAIT, BACKGROUND_WAIT_NOTE_MS, FAILURE_HINTS };
 
 // Runs one job. `ended`: its process is gone and the Bridge wasn't stopped, so another may follow.
 function runJob(job) {

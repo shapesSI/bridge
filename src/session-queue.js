@@ -9,6 +9,7 @@
 // takes them. Both can be gone and come back, so nothing lives only in memory.
 
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const crypto = require("node:crypto");
 
@@ -18,6 +19,10 @@ const FOLDER = /^(claude|codex)-([0-9a-f-]{36})$/;
 function alive(pid) {
   try { process.kill(pid, 0); return true; } catch (error) { return error.code === "EPERM"; }
 }
+
+// Written before this computer last started: whatever process it names is gone,
+// also when another program has that number by now.
+function beforeStart(time) { return time < Date.now() - os.uptime() * 1000 - 5000; }
 
 function folder(directory, agent, id) { return path.join(directory, "queue", `${agent}-${id}`); }
 
@@ -64,9 +69,12 @@ function sessions(directory) {
     .map(([, agent, id]) => ({ agent, id })).filter(({ agent, id }) => waiting(directory, agent, id).length);
 }
 
+// The process that wrote this lock file, if it can still be running.
 function holder(file) {
-  try { return Number(fs.readFileSync(file, "utf8")) || null; }
-  catch (error) { if (error.code === "ENOENT") return null; throw error; }
+  try {
+    const pid = Number(fs.readFileSync(file, "utf8")) || null;
+    return pid && !beforeStart(fs.statSync(file).mtimeMs) && alive(pid) ? pid : null;
+  } catch (error) { if (error.code === "ENOENT") return null; throw error; }
 }
 
 // A lock file names the process that holds it. One left by a process that is
@@ -76,12 +84,10 @@ function lock(file) {
   for (let attempt = 0; attempt < 3; attempt++) {
     try { fs.writeFileSync(file, String(process.pid), { mode: 0o600, flag: "wx" }); return true; }
     catch (error) { if (error.code !== "EEXIST") throw error; }
-    const pid = holder(file);
-    if (pid && alive(pid)) return false;
+    if (holder(file)) return false;
     const stale = `${file}.${crypto.randomUUID()}.stale`;
     try { fs.renameSync(file, stale); } catch (error) { if (error.code === "ENOENT") continue; throw error; }
-    const moved = holder(stale);
-    if (moved && moved !== pid && alive(moved)) { try { fs.linkSync(stale, file); } catch {} }
+    if (holder(stale)) { try { fs.linkSync(stale, file); } catch {} }
     fs.rmSync(stale, { force: true });
   }
   return false;
@@ -90,15 +96,12 @@ function lock(file) {
 function unlock(file) { if (holder(file) === process.pid) fs.rmSync(file, { force: true }); }
 
 // The process that has this session open right now, or null.
-function host(directory, agent, id) {
-  const pid = holder(path.join(folder(directory, agent, id), "host"));
-  return pid && alive(pid) ? pid : null;
-}
+function host(directory, agent, id) { return holder(path.join(folder(directory, agent, id), "host")); }
 
 function open(directory, agent, id) {
   const target = folder(directory, agent, id);
   if (!inFolder(target, () => lock(path.join(target, "host")))) return false;
-  fs.rmSync(path.join(target, "stop"), { force: true });
+  endHandled(directory, agent, id);
   return true;
 }
 
@@ -109,11 +112,14 @@ function askToEnd(directory, agent, id) {
 
 function endAsked(directory, agent, id) { return fs.existsSync(path.join(folder(directory, agent, id), "stop")); }
 
+// That Stop was for what ran until now, not for the message that comes next.
+function endHandled(directory, agent, id) { fs.rmSync(path.join(folder(directory, agent, id), "stop"), { force: true }); }
+
 function close(directory, agent, id) {
   const target = folder(directory, agent, id);
-  fs.rmSync(path.join(target, "stop"), { force: true });
+  endHandled(directory, agent, id);
   unlock(path.join(target, "host"));
   try { fs.rmdirSync(target); } catch { /* Messages wait there, or it is already gone. */ }
 }
 
-module.exports = { waiting, add, remove, move, sessions, lock, unlock, host, open, close, askToEnd, endAsked, alive };
+module.exports = { waiting, add, remove, move, sessions, lock, unlock, host, open, close, askToEnd, endAsked, endHandled, alive, beforeStart };

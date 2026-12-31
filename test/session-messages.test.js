@@ -27,30 +27,57 @@ test("a message to a working session goes into the running turn at its next step
   assert.deepEqual([session.turns, session.last_turn.job_id, session.waiting_messages], [2, second.job_id, 0]);
 });
 
-test("an answer ends the turn while a command still runs, and the session takes the next message", async (t) => {
+test("an answer ends the job while the server it started stays on, and the session takes the next message", async (t) => {
   const f = fixture(t);
-  const first = await f.start("command:1800 start the page");
+  const first = await f.start("forever start the page");
   const done = await finished(f, first.job_id);
-  assert.deepEqual([done.state, done.final, done.left_running, done.exit_code, done.error], ["completed", "answer to command:1800 start the page", 1, 0, null]);
+  assert.deepEqual([done.state, done.final, done.left_running, done.exit_code, done.error], ["completed", "answer to forever start the page", 1, 0, null]);
   const second = await f.send(first.agent_session_id, "what is 2+3");
-  assert.deepEqual([second.delivery, second.joined_job_id], ["delivered", undefined]);
   const answer = await finished(f, second.job_id);
-  assert.deepEqual([answer.state, answer.final], ["completed", "answer to what is 2+3"]);
-  // The command ends, and the job that started it goes on by itself.
+  assert.deepEqual([answer.state, answer.final, answer.delivery, answer.joined_job_id], ["completed", "answer to what is 2+3", "delivered", undefined]);
+  assert.deepEqual([f.codex.publicStatus(first.job_id).final, f.processes().length], ["answer to forever start the page", 1]);
+});
+
+test("a job that waits for its tests goes on until they are done, and a message meanwhile is answered at once", async (t) => {
+  const f = fixture(t);
+  const first = await f.start("command:2600 start the tests");
+  const waiting = await reaches(f, first.job_id, (status) => status.activity?.text === "Waiting on a command it left running");
+  assert.deepEqual([waiting.state, waiting.final], ["running", "answer to command:2600 start the tests"]);
+  const second = await f.send(first.agent_session_id, "what is 2+3");
+  assert.deepEqual([(await finished(f, second.job_id)).final, f.codex.publicStatus(first.job_id).state], ["answer to what is 2+3", "running"]);
+  const session = await f.codex.sessionStatus({ agentSessionId: first.agent_session_id, sessionScope: SCOPE });
+  assert.deepEqual([session.state, session.last_turn.job_id], ["running", first.job_id]);
+  const end = await finished(f, first.job_id);
+  assert.deepEqual([end.state, end.final, end.resumed, end.left_running], ["completed", "command ended", undefined, undefined]);
+  assert.deepEqual([f.codex.publicStatus(second.job_id).final, f.processes().length], ["answer to what is 2+3", 1]);
+});
+
+test("a command that takes too long no longer holds its job, which goes on by itself later", async (t) => {
+  const f = fixture(t, { SHAPES_SESSION_HOLD_MS: "400" });
+  const first = await f.start("command:2000 build everything");
+  const done = await finished(f, first.job_id);
+  assert.deepEqual([done.state, done.final, done.left_running], ["completed", "answer to command:2000 build everything", 1]);
   const later = await reaches(f, first.job_id, (status) => status.resumed === 1 && status.state === "completed");
   assert.deepEqual([later.final, later.left_running], ["command ended", undefined]);
-  assert.equal(f.codex.publicStatus(second.job_id).final, "answer to what is 2+3");
-  assert.equal(f.processes().length, 1);
+});
+
+test("Stop for a job that only waits leaves the others at work", async (t) => {
+  const f = fixture(t);
+  const first = await f.start("command:20000 start the tests");
+  await reaches(f, first.job_id, (status) => status.activity?.text === "Waiting on a command it left running");
+  const second = await f.send(first.agent_session_id, "work:1200 fix the header");
+  await working(f, second.job_id);
+  f.codex.cancelJob(first.job_id);
+  assert.equal((await finished(f, first.job_id)).state, "cancelled");
+  assert.equal(f.codex.publicStatus(second.job_id).state, "running");
+  assert.deepEqual([(await finished(f, second.job_id)).final, f.codex.publicStatus(first.job_id).state], ["answer to work:1200 fix the header", "cancelled"]);
 });
 
 test("an empty result after a good answer changes nothing", async (t) => {
   const f = fixture(t);
   const first = await f.start("command:400 quiet run the tests");
-  assert.equal((await finished(f, first.job_id)).left_running, 1);
-  const later = await reaches(f, first.job_id, (status) => !status.left_running);
-  await sleep(400);
-  const end = f.codex.publicStatus(first.job_id);
-  assert.deepEqual([later.state, end.state, end.final, end.resumed, end.error], ["completed", "completed", "answer to command:400 quiet run the tests", undefined, null]);
+  const end = await finished(f, first.job_id);
+  assert.deepEqual([end.state, end.final, end.resumed, end.error], ["completed", "answer to command:400 quiet run the tests", undefined, null]);
 });
 
 test("a run without a session keeps its answer when its last turn is empty", async (t) => {

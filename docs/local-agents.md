@@ -196,11 +196,11 @@ that did not succeed because of a denial. The final assistant message is kept
 in the job's result file regardless of the log cap, and status adds
 `activity {text, at}` (the current step) and `started_at`. Claude Code can answer
 while a command it started in the background still runs; it stays alive and
-continues when that command reports. In a session the answer ends the job and the
-session stays open for more messages (see below). A run without a session stays
-`running` until its process ends, and after a few seconds with nothing streamed
-its `activity` reads "Waiting on a command it left running" until it streams
-again. An empty result after an answer, which Claude Code gives when such a
+continues when that command reports. The job stays `running` meanwhile, and after a
+few seconds its `activity` reads "Waiting on a command it left running" until
+something is streamed again. In a session a server left on doesn't hold the job, and
+the session takes more messages all the while (see below). A run without a session
+stays `running` until its process ends. An empty result after an answer, which Claude Code gives when such a
 command ends and there is nothing to say about it, never replaces the answer.
 
 Older Claude Code without host prompts still never skips permissions: it runs
@@ -253,16 +253,22 @@ A job without `delivery` was started directly. A waiting job is `queued`.
   started in the background runs. A version that doesn't report messages gets them
   one by one between turns. A read-only run can't be handed messages, and a message
   with other access than the running process needs one of its own: both go to the
-  next run (`--resume`). A command left running gets ten seconds and is then ended
-  for it.
+  next run (`--resume`). A server left on gets ten seconds and is then ended for it.
 - **Codex** takes a message into its running turn with `turn/steer`; where it can't,
   the message is the next turn of the same thread.
-- **A job's own helpers** (subagents) are part of the job: it ends when they have
-  reported. Other messages are answered meanwhile.
+- **What a job still waits for** is part of the job: Claude Code's own helpers
+  (subagents), and a background command such as a test run, which brings it back
+  when it ends. The job stays `running` with its answer so far in `final`, and other
+  messages are answered meanwhile. A command that listens on a port is a server: it
+  stays on and the job is `completed`. So is a job whose command runs for more than
+  ten minutes; it is `resumed` when that ends. On Windows servers aren't recognized,
+  so there a job with a server ends after those ten minutes.
 - **Stop** (`/agents/cancel` on the running job, or `/agents/session/stop`) ends the
   turn and takes back what waited at that moment. `/agents/cancel` on a waiting job
-  takes back only that message. `/agents/session/stop` between turns ends the
-  commands the session left running.
+  takes back only that message; one the agent takes in that very moment stays in the
+  turn it joined. `/agents/cancel` on a job that only waits for its command ends that
+  command and leaves other jobs at work. `/agents/session/stop` between turns ends
+  the commands the session left running.
 - **The Bridge stops or restarts**: waiting messages stay on disk and go out when it
   is back. A message nobody could take for a day ends `not_delivered` instead of
   running out of the blue.
@@ -271,7 +277,8 @@ A job without `delivery` was started directly. A waiting job is `queued`.
 - **Two programs never write one session.** While the person works in it in the
   Claude app or a terminal, messages wait. Once it is only open there, they go on in
   a copy with the same history (`forked_from`, `model_note`); once it is closed, in
-  the session itself.
+  the session itself. That holds too while a server left on keeps our own process
+  open: it ends for the next message, because it doesn't know what was written since.
 
 `GET /agents/session` adds `waiting_messages`. Nothing here calls a model: a message
 is given to the agent once.

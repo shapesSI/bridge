@@ -16,7 +16,8 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // itself when that ends. What a message makes it do is written in the message:
 // `work:MS` (a turn that long), `command:MS` / `helper:MS` (background work that
 // long), `quiet` (it has nothing to say when that ends), `ask` (an approval),
-// `limit` (the account's usage limit), `forever` (a command that never ends).
+// `limit` (the account's usage limit), `forever` (a server that stays on).
+// FAKE_NOTES_INSIDE: it takes note of ended work in the turn that runs.
 const FAKE = `
 const fs=require('node:fs');const a=process.argv.slice(2);const env=process.env;
 if(a.includes('--version')){console.log('2.1.331 (Claude Code)');process.exit(0);}
@@ -50,7 +51,8 @@ async function turn(first){
   const c=/command:(\\d+)/.exec(text),h=/helper:(\\d+)/.exec(text),w=/work:(\\d+)/.exec(text);
   if(c)background('local_bash',Number(c[1]),text.includes('quiet'));
   if(h)background('local_agent',Number(h[1]),false);
-  if(text.includes('forever'))background('local_bash',null);
+  if(text.includes('forever')){const server=require('node:child_process').spawn('/bin/sh',['-c',JSON.stringify(process.execPath)+' -e "require(\\'net\\').createServer().listen(0,\\'127.0.0.1\\')"; true'],{detached:true,stdio:'ignore'});
+    log({server:server.pid});process.on('exit',()=>{try{process.kill(-server.pid,'SIGKILL');}catch{}});background('local_bash',null);await sleep(300);}
   if(text.includes('ask')){const request_id='req-'+(++n);
     out({type:'control_request',request_id,request:{subtype:'can_use_tool',tool_name:'Bash',input:{command:'git push',description:'Push '+text},description:'git push'}});
     await new Promise(r=>{answered=r;});}
@@ -58,6 +60,7 @@ async function turn(first){
     result("You've hit your weekly limit · resets 5am",{is_error:true});return;}
   for(let left=w?Number(w[1]):0;left>0;left-=100){await sleep(100);
     out({type:'assistant',message:{content:[{type:'tool_use',name:'Bash',input:{command:'x',description:'Step of '+text}}]}});
+    if(env.FAKE_NOTES_INSIDE)notes.length=0;
     if(!old)while(queue.length)take(queue.shift(),texts);}
   const answer='answer to '+texts.join(' + ');say(answer);await sleep(20);result(answer);
 }
@@ -65,9 +68,11 @@ async function next(){if(busy)return;busy=true;
   while(queue.length||notes.length)await turn(queue.length?queue.shift():notes.shift());
   busy=false;if(ended&&!tasks.size)process.exit(0);}
 const host=a.includes('--permission-prompt-tool');let plain='';
+process.on('SIGTERM',()=>process.exit(143));
 if(host)require('node:readline').createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line);
   if(m.type==='user'){const message={uuid:m.uuid,text:[].concat(m.message.content).map(p=>p.text??p).join('')};queue.push(message);state(message,'queued');next();}
   if(m.type==='control_response'){answered?.();}
+  if(m.type==='control_request'&&m.request.subtype==='stop_task'){tasks.delete(m.request.task_id);list();notes.push('');next();}
   if(m.type==='control_request'&&m.request.subtype==='cancel_async_message'){const i=queue.findIndex(q=>q.uuid===m.request.message_uuid);
     if(i>=0)state(queue.splice(i,1)[0],'cancelled');out({type:'control_response',response:{subtype:'success',request_id:m.request_id,response:{cancelled:i>=0}}});}
 }).on('close',()=>{ended=true;if(!busy&&!tasks.size)process.exit(0);});
@@ -88,7 +93,7 @@ function fixture(t, more = {}) {
   const codex = require("../../src/codex");
   const log = () => (fs.existsSync(env.FAKE_LOG) ? fs.readFileSync(env.FAKE_LOG, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) : []);
   t.after(async () => {
-    for (const { start } of log()) if (start) try { process.kill(-start, "SIGKILL"); } catch {}
+    for (const { start, server } of log()) for (const pid of [start, server]) if (pid) try { process.kill(-pid, "SIGKILL"); } catch {}
     await sleep(100);
     for (const [key, value] of Object.entries(saved)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
