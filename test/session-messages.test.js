@@ -10,11 +10,12 @@ const { fixture, reaches, finished, working, sleep, SCOPE } = require("./fixture
 
 test("a message to a working session goes into the running turn at its next step", async (t) => {
   const f = fixture(t);
-  const first = await f.start("work:900 build");
+  const first = await f.start("work:900 build", { title: "The build" });
   await working(f, first.job_id);
   const second = await f.send(first.agent_session_id, "also the tests", { requestKey: "k".repeat(20) });
   assert.deepEqual([second.state, second.delivery, second.joined_job_id], ["running", "delivered", first.job_id]);
   assert.ok(Date.parse(second.delivered_at));
+  assert.equal(second.session_title, "The build");
   // A retry of the same request is the same message.
   const again = await f.send(first.agent_session_id, "also the tests", { requestKey: "k".repeat(20) });
   assert.deepEqual([again.job_id, again.deduplicated], [second.job_id, true]);
@@ -76,7 +77,7 @@ test("Stop for a job that only waits leaves the others at work", async (t) => {
 
 test("Stop for a message ends its turn, not the test run another one waits for", async (t) => {
   const f = fixture(t);
-  const first = await f.start("command:3000 run the tests");
+  const first = await f.start("command:6000 run the tests");
   await reaches(f, first.job_id, (status) => status.activity?.text === "Waiting on a command it left running");
   const second = await f.send(first.agent_session_id, "work:9000 quick question");
   await working(f, second.job_id);

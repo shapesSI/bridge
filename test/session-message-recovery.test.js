@@ -99,6 +99,16 @@ test("a new message tries again before the limit ends; while it still holds, all
   assert.deepEqual(f.taken().slice(-3), ["and then this", "does it work again?", "and now?"]);
 });
 
+test("a message written while the limit's news still comes in is tried all the same", async (t) => {
+  const f = fixture(t, { FAKE_RESET: String(Math.floor(Date.now() / 1000) + 3600), FAKE_SLOW_EXIT: "1" });
+  const { first, second } = await limited(f);
+  await finished(f, first.job_id);
+  const third = await f.send(first.agent_session_id, "does it work again?");
+  assert.equal(f.processes().length, 1, "the process that hit it is still on its way out");
+  for (const { job_id } of [second, third]) assert.equal((await finished(f, job_id)).state, "completed");
+  assert.deepEqual(f.taken().slice(-2), ["and then this", "does it work again?"]);
+});
+
 test("a message whose process died while taking it doesn't hold up the ones behind it", async (t) => {
   const f = fixture(t);
   const first = await f.start("begin"), id = first.agent_session_id, directory = path.join(f.env.SHAPES_CODEX_JOB_DIR, "sessions");

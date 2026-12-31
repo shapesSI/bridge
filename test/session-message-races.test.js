@@ -33,11 +33,11 @@ test("a helper that ends during the next message's turn finishes its own job, an
 
 test("a helper whose report went into another message's turn doesn't keep its job open", async (t) => {
   const f = fixture(t, { FAKE_NOTES_INSIDE: "1" });
-  const first = await f.start("helper:700 look around");
+  const first = await f.start("helper:1500 look around");
   await reaches(f, first.job_id, (status) => status.final);
-  const second = await f.send(first.agent_session_id, "work:1500 next");
-  assert.equal((await finished(f, second.job_id)).final, "answer to work:1500 next");
-  assert.deepEqual([(await finished(f, first.job_id)).state, f.codex.publicStatus(first.job_id).final], ["completed", "answer to helper:700 look around"]);
+  const second = await f.send(first.agent_session_id, "work:3000 next");
+  assert.equal((await finished(f, second.job_id)).final, "answer to work:3000 next");
+  assert.deepEqual([(await finished(f, first.job_id)).state, f.codex.publicStatus(first.job_id).final], ["completed", "answer to helper:1500 look around"]);
 });
 
 test("a command that ends during the next message's turn is its own job's news", async (t) => {

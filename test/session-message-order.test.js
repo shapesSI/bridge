@@ -4,7 +4,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { fixture, reaches, finished, working, SCOPE } = require("./fixtures/claude-session");
+const { fixture, reaches, finished, working, until, SCOPE } = require("./fixtures/claude-session");
 
 test("an older Claude Code that says nothing about messages takes them one turn after the other", async (t) => {
   const f = fixture(t, { FAKE_OLD: "1" });
@@ -71,7 +71,7 @@ test("Stop between two turns ends a command the session left running", async (t)
   assert.equal(f.codex.stopSession({ agentSessionId: first.agent_session_id, sessionScope: SCOPE }).stopped, true);
   const end = await reaches(f, first.job_id, (status) => !status.left_running);
   assert.deepEqual([end.state, end.final], ["completed", "answer to forever serve the page"]);
-  assert.equal(f.codex.stopSession({ agentSessionId: first.agent_session_id, sessionScope: SCOPE }).stopped, false);
+  await until(() => f.codex.stopSession({ agentSessionId: first.agent_session_id, sessionScope: SCOPE }).stopped, (stopped) => stopped === false);
 });
 
 test("an approval belongs to the message that needs it", async (t) => {

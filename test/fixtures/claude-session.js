@@ -15,7 +15,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // next turn and says so by their id, reports background work, and goes on by
 // itself when that ends. What a message makes it do is written in the message:
 // `work:MS` (a turn that long), `command:MS` / `helper:MS` (background work that
-// long), `quiet` (it has nothing to say when that ends), `ask` (an approval),
+// long), `shell:MS` (such a command that runs in a real shell), `quiet` (it has nothing to say when that ends), `ask` (an approval),
 // `limit` (the account's usage limit), `forever` (a server that stays on).
 // FAKE_LIMITED: while this file exists, the account is at its limit whatever the message says.
 // FAKE_SLOW_EXIT: it doesn't react when it is asked to end.
@@ -52,6 +52,8 @@ async function turn(first){
   const text=first.text;
   const c=/command:(\\d+)/.exec(text),h=/helper:(\\d+)/.exec(text),w=/work:(\\d+)/.exec(text);
   if(c)background('local_bash',Number(c[1]),text.includes('quiet'));
+  const s=/shell:(\\d+)/.exec(text);
+  if(s){const shell=require('node:child_process').spawn('/bin/sh',['-c','sleep '+Number(s[1])/1000+'; true'],{detached:true,stdio:'ignore'});log({server:shell.pid});background('local_bash',Number(s[1]));}
   if(h)background('local_agent',Number(h[1]),false);
   if(text.includes('forever')){const server=require('node:child_process').spawn('/bin/sh',['-c',JSON.stringify(process.execPath)+' -e "require(\\'net\\').createServer().listen(0,\\'127.0.0.1\\')"; true'],{detached:true,stdio:'ignore'});
     log({server:server.pid});process.on('exit',()=>{try{process.kill(-server.pid,'SIGKILL');}catch{}});background('local_bash',null);await sleep(300);}
