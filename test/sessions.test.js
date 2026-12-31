@@ -102,7 +102,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
     for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
-    fs.rmSync(directory, { recursive: true, force: true });
+    fs.rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
   const identity = { session_id: crypto.randomUUID(), scope_id: "backend-actor-room-device-binding" };
   const create = { ...identity, cwd: directory, workspace_write: true, funding: "shapes_credits" };

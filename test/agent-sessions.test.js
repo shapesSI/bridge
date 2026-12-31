@@ -45,7 +45,7 @@ let prompt='';process.stdin.on('data',b=>prompt+=b);process.stdin.on('end',async
   Object.assign(process.env, env);
   t.after(() => {
     for (const [key, value] of Object.entries(saved)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
   const runs = () => (fs.existsSync(env.FAKE_LOG) ? fs.readFileSync(env.FAKE_LOG, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse) : []);
   return { dir, work, env, runs, codex: require("../src/codex") };
@@ -202,7 +202,7 @@ test("two follow-ups at once to a session open in the Claude app make one copy",
 test("a Claude Code transcript reads as the conversation, without tool traffic or bookkeeping", (t) => {
   const { claudeTranscriptMessages } = require("../src/agent-sessions");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shapes-transcript-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   const file = path.join(dir, "s.jsonl");
   const lines = [
     { type: "summary", summary: "old" },
@@ -225,7 +225,7 @@ test("a Claude Code transcript reads as the conversation, without tool traffic o
 // A fake Codex app-server for the session transport.
 function codexServer(t, { configuredModel, models, thread }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shapes-codex-session-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   const executable = path.join(dir, "fake-codex");
   fs.writeFileSync(executable, `#!${process.execPath}
 const fs=require('node:fs');const input=[];
@@ -392,7 +392,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
   Object.assign(process.env, env);
   t.after(() => {
     for (const [key, value] of Object.entries(saved)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
   const runs = () => fs.readFileSync(env.FAKE_LOG, "utf8").trim().split("\n").map(JSON.parse);
   return { work, runs, codex: require("../src/codex") };
