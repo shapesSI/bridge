@@ -234,6 +234,29 @@ test("a long session keeps its last steps and stays small", (t) => {
   assert.ok(JSON.stringify(page).length < 450 * 1024 && page.steps.length > 40);
 });
 
+test("on Windows a feed and a story are replaced although somebody reads them", (t) => {
+  const dir = directory(t), rename = fs.renameSync, platform = Object.getOwnPropertyDescriptor(process, "platform");
+  const held = new Map(); // file -> how many more times it can't be replaced
+  Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+  t.after(() => Object.defineProperty(process, "platform", platform));
+  t.mock.method(fs, "renameSync", (from, to) => {
+    const left = held.get(path.basename(to)) ?? 3;
+    held.set(path.basename(to), left - 1);
+    if (left > 0) throw Object.assign(new Error("somebody reads it"), { code: "EPERM" });
+    return rename(from, to);
+  });
+  const job = { id: ID, directory: path.join(dir, "job") };
+  fs.mkdirSync(job.directory);
+  const steps = watch(() => job);
+  steps.open(dir, "claude", ID);
+  steps.put({ id: "a", kind: "text", state: "done", text: "Hello", at: new Date().toISOString() });
+  steps.ended(job, "All done");
+  steps.close();
+  assert.deepEqual(read(dir, "claude", ID).steps.map((step) => step.text), ["Hello"]);
+  assert.deepEqual(storyOf(job.directory).said.map((piece) => piece.text), ["Hello"]);
+  assert.deepEqual([...held.values()], [-1, -1]);
+});
+
 test("the owner sees the message, its approval and its end, and reads on while it works", async (t) => {
   const f = fixture(t);
   const first = await f.start("ask before the build");

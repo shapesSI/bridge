@@ -29,8 +29,10 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const { cleanWords } = require("./clean-words");
+const { replaceStateFile } = require("./state");
 
 const FLUSH_MS = 100;
+const REPLACE_MS = 2000; // On Windows a file can't be replaced while somebody reads it.
 const MAX_FILE = 4 * 1024 * 1024; // Then it starts over with its last steps.
 const MAX_STEPS = 200, MAX_SNAPSHOT = 400 * 1024, MAX_PAGE = 512 * 1024;
 const MAX_TEXT = 40000, MAX_OUTPUT = 8000, MAX_COMMAND = 4000, MAX_PATCH_LINES = 400, MAX_LINE = 500;
@@ -96,7 +98,7 @@ function record(directory, agent, id) {
     // A new feed: whoever reads the old one gets these steps as a fresh start.
     const text = [JSON.stringify({ feed: crypto.randomUUID() }), ...newest(fold(before)).map((step) => JSON.stringify(step))].join("\n") + "\n";
     fs.writeFileSync(`${file}.new`, text, { mode: 0o600 });
-    fs.renameSync(`${file}.new`, file);
+    replaceStateFile(`${file}.new`, file, { budgetMs: REPLACE_MS });
     size = Buffer.byteLength(text);
   }
   return {
@@ -273,7 +275,7 @@ function watch(current) {
     const file = path.join(own.directory, "story.json");
     try {
       fs.writeFileSync(`${file}.new`, JSON.stringify(own.story.view(answer)), { mode: 0o600 });
-      fs.renameSync(`${file}.new`, file);
+      replaceStateFile(`${file}.new`, file, { budgetMs: REPLACE_MS });
     } catch { /* A full disk, say. The work itself goes on. */ }
   };
   return {
