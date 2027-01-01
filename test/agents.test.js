@@ -353,6 +353,17 @@ test("native Claude cancellation reports the selected agent and then a stopped j
   assert.equal((await f.request(`/agents/status?job_id=${job.body.job_id}`)).body.state, "cancelled");
 });
 
+test("Claude Code is asked to change files with its editing tools, where it changes files and its version can be told", () => {
+  const { argumentsFor } = require("../src/agents");
+  const note = (request) => { const args = argumentsFor("claude", { cwd: "/w", sandbox: "workspace-write", ...request }), at = args.indexOf("--append-system-prompt"); return at < 0 ? null : args[at + 1]; };
+  for (const request of [{}, { claudeHost: true }, { claudeHost: true, resumeSessionId: "s" }, { permissionMode: "auto" }]) {
+    assert.match(note({ ...request, editNote: true }), /with your Edit and Write tools/);
+    assert.equal(note(request), null);
+  }
+  assert.equal(note({ sandbox: "read-only", editNote: true }), null);
+  assert.ok(!argumentsFor("codex", { cwd: "/w", sandbox: "workspace-write", editNote: true }).includes("--append-system-prompt"));
+});
+
 test("write jobs run the local agents with full access and no approval prompts; read-only stays read-only", () => {
   const { argumentsFor } = require("../src/agents");
   const codexWrite = argumentsFor("codex", { sandbox: "workspace-write", cwd: "/w" });

@@ -39,6 +39,20 @@ test("a message that needs a process of its own waits for a long command", { ski
   assert.deepEqual([end.state, end.final, end.resumed, f.processes().length], ["completed", "command ended", 1, 2]);
 });
 
+test("a message that needs a process of its own also waits until the end of the command is told", { skip: process.platform === "win32" }, async (t) => {
+  const { f, job, id } = await longCommand(t, 5000, { FAKE_NEWS_MS: "2500", SHAPES_SESSION_LEAVE_MS: "5000", SHAPES_SESSION_WRITES_MS: "300" });
+  // Somebody has worked in the session in their own app, so the message can't go into this process any more.
+  const ours = { sessionId: id, pid: f.processes()[0].start, status: "idle" };
+  const active = (rows) => fs.writeFileSync(f.env.FAKE_ACTIVE, JSON.stringify(rows));
+  active([ours, { sessionId: id, kind: "interactive", status: "busy", pid: process.pid }]);
+  const message = await f.send(id, "and now this");
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+  active([ours]);
+  assert.equal((await finished(f, message.job_id)).state, "completed");
+  const end = await resumed(f, job);
+  assert.deepEqual([end.state, end.final, end.error], ["completed", "command ended", null]);
+});
+
 test("a long command that has to end for a waiting message says so, and the answer before it stays", { skip: process.platform === "win32" }, async (t) => {
   const { f, job, id, answer } = await longCommand(t, 60000, { SHAPES_SESSION_LONG_MS: "3000" });
   const question = await f.send(id, "what is 2+3", { sandbox: "read-only" });

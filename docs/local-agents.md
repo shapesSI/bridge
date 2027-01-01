@@ -292,6 +292,54 @@ A job without `delivery` was started directly. A waiting job is `queued`.
   the session itself. That holds too while a server left on keeps our own process
   open: it ends for the next message, because it doesn't know what was written since.
 
+**Watching a session.** `GET /agents/live?job_id=…` gives what the agent does in that
+job's session, step by step: its words while it writes them, commands with their
+output, changed files with the lines added and removed, its to-do list, its helpers,
+and the approvals and questions it waits for. `/capabilities` advertises
+`features.live_steps`.
+
+- Without `after` it answers with the newest steps and `reset: true`. Pass the
+  `cursor` of one answer as `after` of the next: that read waits up to 20 seconds and
+  returns as soon as something is new (`wait=0` doesn't wait). A step comes back with
+  new values for its fields; `add` holds text that goes on where the last read ended.
+  `reset: true` later on means: forget the steps you have, these are the ones.
+- The kinds of steps and their fields are listed in `src/live-steps.js`. `state` is the
+  session's (`running`, `waiting_on_user` or `idle`) and `job_id` its last turn's job.
+- **For the computer's owner alone.** Unlike a status, a step holds the full command,
+  its output and file contents. A host shows it only to the signed-in person whose
+  computer this is, while they watch. It never stores it, logs it, shows it to other
+  people in a chat or gives it to a model.
+- The steps stay in a private file on the computer, at most a few megabytes a session,
+  for two weeks after the last one. Watching costs the agent nothing.
+- Every step has the `job` whose turn it is part of, and `words`: the step in a few
+  words while it runs and after it, the same ones as in `story` below. The ids are the
+  same too, so a host can lay one over the other.
+- Personal Claude Code and Codex sessions alike. The built-in runtime has its own events.
+- Claude Code is told to change files with its editing tools, because a change made with a
+  shell command (`sed`, a heredoc) is only a command here: no lines added or removed.
+- Claude Code's own questions (`AskUserQuestion`) come as a form (`kind: "input"`) and
+  are answered through `/agents/respond` like any other.
+
+**What a chat may show to everybody in it.** `GET /agents/status?job_id=…&steps=1` adds
+`story`: `said`, what the agent wrote on the way (whole pieces, without its answer), and
+`steps`, its last thirty steps in a few words (`text` while one runs, `done` after it, its
+times and `ok`), with their number in `step_count`. It never has a command, output,
+file content, a helper's own steps or an action its owner refused. Without `steps=1` a
+status stays as it was, so that a model that asks for one isn't given all this to read.
+A status says `answered: true` while a job has its answer and still waits for something it
+started.
+
+**What is taken out of the words.** What an agent writes, its steps in a few words, its
+answer, what `/agents/read` returns and its errors are cleaned on the computer before they
+leave it, all by `src/clean-words.js`: passwords, keys, tokens, sign-in links with a code in
+them and private keys become `[redacted]`, and the home folder becomes `~`. The whole text is
+cleaned before it is shortened, and a piece only once it is whole, so a value that arrives in
+two parts is still found. File names, commit ids, e-mail addresses and names stay in words and
+answers. A value is found by how it looks or by the name in front of it, not by what a
+sentence means, so an agent shouldn't be asked to write a password into its answer. The
+owner's own feed (`/agents/live`) and approval forms show everything as it is, because they
+go to that person alone.
+
 `GET /agents/session` adds `waiting_messages`. Nothing here calls a model: a message
 is given to the agent once.
 

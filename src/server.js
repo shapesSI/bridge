@@ -19,6 +19,7 @@
 //   GET  /agents        -> check local Codex and Claude Code readiness
 //   POST /agents/start  -> delegate {agent?, prompt, cwd?, workspace_write?, images?}
 //   GET  /agents/status -> wait up to 20 seconds for a job {job_id in query}
+//   GET  /agents/live   -> its session's steps, wait up to 20 seconds for new ones {job_id, after? in query}
 //   POST /agents/cancel -> request cancellation {job_id}
 //   GET  /agents/jobs   -> recent jobs {request_key?, limit? in query}
 //   POST /codex/start   -> start a local Codex task {prompt, cwd?, workspace_write?}
@@ -36,7 +37,7 @@ const { elevationStatus, adminAvailable } = require("./command-shell");
 const commandJobs = require("./command-jobs");
 const { URL } = require("node:url");
 const { startJob, publicStatus, listJobs, cancelJob, respondJob, sendTurn, sessionStatus,
-  readSession: readAgentSession, stopSession, listSessions } = require("./codex");
+  readSession: readAgentSession, stopSession, listSessions, liveSteps, jobStory } = require("./codex");
 const { listAgents } = require("./agents");
 const { normalizeImages } = require("./agent-images");
 const { expandHome } = require("./local-workspace");
@@ -273,6 +274,8 @@ function startServer({ port, token, computerControl = createComputerControl(), p
         agent_images: true, agent_any_folder: true,
         // A message to a working session waits for it instead of being refused.
         session_queue: true,
+        // Its steps as they happen, for the computer's owner (GET /agents/live).
+        live_steps: true,
         ...runtimeCapabilities(), computer_control: computerControl.available(),
         computer_app_control: Boolean(computerControl.appControlAvailable?.()),
         computer_brief_activation: Boolean(computerControl.briefActivationAvailable?.()),
@@ -462,11 +465,29 @@ function startServer({ port, token, computerControl = createComputerControl(), p
           const id = url.searchParams.get("job_id");
           log(`AGENT STATUS: ${id}`);
           const result = await waitForCodex(id, req, res, route === "/codex/status" ? "codex" : undefined, url.searchParams.get("wait") === "0");
-          if (!res.destroyed) return sendJson(res, 200, result);
+          // For the chat's own page, which shows them; the model only gets the status.
+          const story = url.searchParams.get("steps") === "1" ? jobStory(id) : null;
+          if (!res.destroyed) return sendJson(res, 200, story ? { ...result, story } : result);
           return;
         } catch (err) {
           return sendJson(res, 400, { error: err.message });
         }
+      }
+
+      // For the computer's owner while they watch: commands, output and changes
+      // in full. Absent from the model's actions, and never logged.
+      if (route === "/agents/live" && method === "GET") {
+        try {
+          if ([...url.searchParams.keys()].some((key) => !["job_id", "after", "wait"].includes(key))) return sendJson(res, 400, { error: "Supply job_id, and optional after and wait." });
+          const query = { jobId: url.searchParams.get("job_id"), after: url.searchParams.get("after") || undefined };
+          const deadline = Date.now() + (url.searchParams.get("wait") === "0" ? 0 : 20000);
+          let page = liveSteps(query);
+          while (!page.steps.length && Date.now() < deadline && !req.aborted && !res.destroyed) {
+            await new Promise((resolve) => setTimeout(resolve, 50));
+            page = liveSteps(query);
+          }
+          return res.destroyed ? undefined : sendJson(res, 200, page);
+        } catch (err) { return sessionError(res, err); }
       }
 
       // Human UI service only. Deliberately absent from the model's capabilities

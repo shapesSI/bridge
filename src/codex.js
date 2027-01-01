@@ -19,6 +19,8 @@ const { replaceStateFile } = require("./state");
 const { normalizeSessionInput, runtimeSessionInput } = require("./session-input");
 const sessions = require("./agent-sessions");
 const queue = require("./session-queue");
+const live = require("./live-steps");
+const { cleanWords, cleanError } = require("./clean-words");
 const { runClaude } = require("./claude-run");
 
 const MAX_OUTPUT = 64 * 1024;
@@ -61,30 +63,12 @@ const FAILURE_HINTS = [
     (name) => `${name} could not reach its service from this computer. Check the internet connection, then retry.`],
 ];
 
-// Agent-reported errors are short, user-facing messages; stdout/stderr logs
-// stay private. Credentials, long opaque values, home paths and email
-// addresses are removed regardless: the quote can reach a group chat.
-function sanitizeAgentError(text) {
-  if (typeof text !== "string") return "";
-  return text.replace(/\b(?:sk|rk|pk|sess)-[A-Za-z0-9_-]{8,}/g, "[redacted]")
-    // A URL's user:password, up to the last @ before its host.
-    .replace(/\b([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s/@:]*:[^\s/]*@/g, "$1[redacted]@")
-    // An Authorization value whatever its scheme; elsewhere "Basic" needs a credential-shaped value ("Basic plan" stays).
-    .replace(/\b((?:proxy-)?authorization["']?\s*[:=]\s*["']?)((?:basic|bearer|digest|token)\s+)?[^\s"',}]+/gi, "$1$2[redacted]")
-    .replace(/\bBearer\s+\S+/gi, "Bearer [redacted]")
-    .replace(/\b(basic)\s+(?=[A-Za-z0-9+/]*[\d=])[A-Za-z0-9+/]{8,}={0,2}/gi, "$1 [redacted]")
-    .replace(/\b([A-Za-z0-9_-]*(?:token|key|password|passwd|secret))(["']?\s*[:=]\s*["']?)[^\s"',}]+/gi, "$1$2[redacted]")
-    .replace(/(?:\/(?:Users|home)\/|[A-Za-z]:\\Users\\)[^\s/\\"']+/g, "~")
-    .replace(/[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,}\b/g, "[email]")
-    .replace(/[A-Za-z0-9+/_=-]{32,}/g, "[redacted]")
-    .replace(/\s+/g, " ").trim().slice(0, 300);
-}
-
 // Claude result text can be model prose, so it is only classified, never quoted.
 function failureReason({ agent, agentError, exitCode, signal, errorType, funding }) {
   const name = agentName(agent);
   const funded = funding === "shapes_credits";
-  const reported = sanitizeAgentError(agentError);
+  // It is quoted in a short, cleaned form; stdout/stderr logs stay private.
+  const reported = cleanError(agentError);
   if (reported) {
     // Classify the raw text: redaction can remove the words a hint needs.
     const hint = FAILURE_HINTS.find(([, pattern]) => pattern.test(agentError));
@@ -358,7 +342,7 @@ async function startJob({ promptFile, prompt: suppliedPrompt, input: suppliedInp
     selected = { ...runtime, id: "codex" };
   } else if (like) {
     // Another message for an agent that already runs this session.
-    selected = { id: like.agent, executable: like.executable, hostPrompts: like.claudeHost === true, nameFlag: like.nameFlag === true,
+    selected = { id: like.agent, executable: like.executable, hostPrompts: like.claudeHost === true, nameFlag: like.nameFlag === true, partialText: like.partialText === true, editNote: like.editNote === true,
       ...(like.personalProfile ? { transport: "bundled_personal", profile: like.personalProfile, version: bundledRuntime().version } : {}) };
   } else selected = preselected || await selectAgent(agent, cwd);
   agent = selected.id;
@@ -401,7 +385,9 @@ async function startJob({ promptFile, prompt: suppliedPrompt, input: suppliedInp
     ...(claudeHost ? { claudeHost: true } : {}),
     ...(permissionMode ? { permissionMode } : {}),
     ...(sessionScope ? { sessionScope, title: sessionTitle, startedBy, agentSessionId, resumeSessionId, forkFromSessionId,
-      ...(agent === "claude" && selected.nameFlag ? { nameFlag: true } : {}) } : {}) }));
+      ...(agent === "claude" && selected.nameFlag ? { nameFlag: true } : {}),
+      ...(agent === "claude" && selected.partialText ? { partialText: true } : {}),
+      ...(agent === "claude" && selected.editNote ? { editNote: true } : {}) } : {}) }));
   saveState(directory, state);
   if (requestKey) {
     let existing;
@@ -564,7 +550,7 @@ function getStatus(id, expectedAgent) {
       state.finishedAt = new Date().toISOString();
     }
   }
-  const final = readOutput(directory, "result.txt");
+  const final = cleanWords(readOutput(directory, "result.txt"));
   const finalResult = bounded(final, 8000);
   return {
     job_id: id, state: state.status, agent, interactive: state.interactive === true,
@@ -575,6 +561,8 @@ function getStatus(id, expectedAgent) {
     ...(typeof state.forkedFrom === "string" ? { forked_from: state.forkedFrom } : {}),
     ...(typeof state.modelNote === "string" ? { model_note: state.modelNote } : {}),
     ...deliveryStatus(state),
+    // It has answered, and still waits for something it started.
+    ...(state.answered && !TERMINAL.has(state.status) ? { answered: true } : {}),
     // What the agent actually got and ran under: how many of the person's
     // images, and Claude Code's own permission mode from its init event.
     ...(Number.isInteger(state.images) ? { images: state.images } : {}),
@@ -1080,6 +1068,7 @@ function toCopy(job, record) {
   queue.add(directory, record.agent, id, job.id); // Before its state says so: it is in line all the while.
   saveState(job.directory, job.state);
   moveWaiting(record.agent, original, id, job.id);
+  live.copy(directory, record.agent, original, id);
   queue.close(directory, record.agent, original);
 }
 
@@ -1166,6 +1155,25 @@ function stopSession({ agentSessionId, sessionScope }) {
     job_id: turn.job_id, state: cancelled.state, cancel_requested: cancelled.cancel_requested };
 }
 
+// What this job's chat may show of its work to everybody in it.
+const jobStory = (id) => live.storyOf(jobDir(id));
+
+/**
+ * What the agent does in this job's session, for the computer's owner who
+ * watches it (live-steps.js). It follows the session into its copy.
+ */
+function liveSteps({ jobId, after }) {
+  const job = UUID.test(jobId || "") && loadJob(jobId);
+  if (!job) throw new Error("No local job has that id.");
+  const { agent, agentSessionId } = job.state, scope = job.request.sessionScope;
+  if (!scope) throw new Error("This job has no session to watch.");
+  if (!agentSessionId) return { steps: [], cursor: null, reset: true, state: "running" }; // A new Codex thread gets its id in a moment.
+  const record = latestFork(scopedRecord(agentSessionId, scope), scope), last = lastTurn(record);
+  const working = last && !TERMINAL.has(last.state);
+  return { ...live.read(sessionsDirectory(), agent, record.agent_session_id, after), agent, agent_session_id: record.agent_session_id,
+    state: working ? last.state : "idle", ...(last ? { job_id: last.job_id } : {}) };
+}
+
 function listSessions({ sessionScope, limit = 10 }) {
   const scope = sessions.sessionScope(sessionScope);
   const count = Number(limit);
@@ -1186,15 +1194,22 @@ async function superviseInteractive({ id: ownId, directory, state, request }) {
   let steering = null, steerAfter = 0, bridgeStopped = false;
   let stopped, failed = false, timer, poll, session, toolProxy, toolBroker, resourceClosure;
   const logs = { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
+  // What it does, step by step, for the person who watches and for the chat. The built-in runtime has its own.
+  const own = { id: ownId, directory, state, request };
+  const watched = request.gateway ? null : live.watch(() => joined.at(-1) || own);
+  const steps = watched && live.codexSteps(watched.put, { cwd: request.cwd });
+  const show = (work) => { if (watched) try { work(); } catch { /* A full disk, say. The work itself goes on. */ } };
+  const watchSession = (id) => show(() => { if (request.sessionScope) watched.open(sessionsDirectory(), "codex", id); });
   const persist = () => {
     state.pendingRequests = [...pending.values()].map((value) => value.display);
     if (!stopped) state.status = pending.size ? "waiting_on_user" : "running";
     saveState(directory, state);
   };
-  const clearRequest = (nativeId) => {
+  const clearRequest = (nativeId, outcome = "stopped") => {
     for (const [id, value] of pending) {
       if (value.native.id !== nativeId) continue;
       pending.delete(id);
+      show(() => watched.put({ id, state: outcome, ended_at: new Date().toISOString() }));
       fs.rmSync(path.join(directory, `${id}.request.json`), { force: true });
       fs.rmSync(path.join(directory, `${id}.response.json`), { force: true });
     }
@@ -1235,6 +1250,7 @@ async function superviseInteractive({ id: ownId, directory, state, request }) {
       joined.push(job);
       delivered(job, { status: "running", startedAt: new Date().toISOString(), supervisorPid: process.pid, agentPid: state.agentPid,
         threadId: state.threadId, joinedJobId: ownId });
+      show(() => watched.put(live.messageStep(job)));
     } catch (error) {
       steerAfter = error.unsupported ? Infinity : Date.now() + 2000;
       queue.unlock(lock);
@@ -1242,6 +1258,8 @@ async function superviseInteractive({ id: ownId, directory, state, request }) {
   };
   Object.assign(state, { supervisorPid: process.pid, status: "running", startedAt: new Date().toISOString() });
   persist();
+  if (state.agentSessionId) watchSession(state.agentSessionId);
+  show(() => watched.put(live.messageStep(own)));
   try {
     if (fs.existsSync(path.join(directory, "cancel"))) { stopped = "cancelled"; return { ended: true }; }
     if (request.gateway) toolProxy = createNativeToolProxy({ gateway: request.gateway, token: process.env.SHAPES_NATIVE_TOOL_TOKEN,
@@ -1271,11 +1289,13 @@ async function superviseInteractive({ id: ownId, directory, state, request }) {
       onEvent(value) {
         if (request.gateway) value = redactRuntimeValue(value);
         if (!request.gateway) for (const job of [{ directory, state }, ...joined]) noteActivity(job.directory, job.state, value);
+        show(() => steps.event(value));
         if (state.sessionId) appendJobEvent(directory, value);
         if (value.type === "usage.updated") { state.usage = value.usage; state.runtimeUsageTotal = value.total_usage; persist(); }
         if (value.type === "thread.started") {
           state.threadId = value.thread_id;
           if (request.sessionScope) bindSession(state, request, value.thread_id);
+          watchSession(value.thread_id);
           persist();
         }
         if (value.type === "model.substituted") {
@@ -1304,6 +1324,7 @@ async function superviseInteractive({ id: ownId, directory, state, request }) {
           writePrivate(path.join(directory, "result.txt"), result.subarray(0, MAX_OUTPUT));
         }
       },
+      ...(watched ? { onLive(value) { show(() => steps.event(value)); } } : {}),
       onDiagnostic(kind, chunk) {
         if (!Object.prototype.hasOwnProperty.call(logs, kind)) return;
         if (request.gateway && process.env.SHAPES_RUNTIME_TOKEN) chunk = Buffer.from(String(chunk).split(process.env.SHAPES_RUNTIME_TOKEN).join("[redacted]"));
@@ -1320,6 +1341,7 @@ async function superviseInteractive({ id: ownId, directory, state, request }) {
           pending.set(display.id, { native, display });
           writePrivate(path.join(directory, `${display.id}.request.json`), JSON.stringify({ native, display }));
           persist();
+          show(() => watched.put(live.askStep(joined.at(-1) || own, display, native.params?.itemId)));
         } catch {
           failed = true;
           state.errorType = "unsupported_approval";
@@ -1342,7 +1364,7 @@ async function superviseInteractive({ id: ownId, directory, state, request }) {
           const response = JSON.parse(fs.readFileSync(file, "utf8"));
           if (response.cancel) { stop("cancelled"); return; }
           session.respond(value.native.id, response.result);
-          clearRequest(value.native.id);
+          clearRequest(value.native.id, "done");
         } catch {
           failed = true;
           state.error = "The local agent could not accept the response. The task stopped.";
@@ -1397,7 +1419,9 @@ async function superviseInteractive({ id: ownId, directory, state, request }) {
     // The terminal state is the job's last write: whoever sees it can rely
     // on the complete event history (and may remove the job directory).
     if (state.sessionId) appendJobEvent(directory, { type: "job.finished", state: state.status });
+    show(() => { steps.over(); for (const job of [own, ...joined]) watched.ended(job, readOutput(directory, "result.txt")); });
     saveState(directory, state);
+    show(() => { for (const { id } of [own, ...joined]) watched.put(live.endStep({ id, state })); watched.close(); });
     for (const job of joined) {
       const result = readOutput(directory, "result.txt");
       if (result) writePrivate(path.join(job.directory, "result.txt"), result);
@@ -1446,32 +1470,23 @@ function resumeContext(id) {
     inputContext: state.inputDelivered ? state.inputContext || {} : {} };
 }
 
-// "What it's doing now" for the chat's task card: one short line from the
-// agent's own stream (a step it named, a command, a file), never its private
-// reasoning. Saved at most every two seconds.
-// A command's program name only ("Running git"): commands can carry secrets
-// and the line can reach a group chat.
-function commandName(command) {
-  let text = Array.isArray(command) ? command.join(" ") : String(command || "");
-  text = text.replace(/^\s*(?:\S*[\\/])?(?:ba|z|da)?sh(?:\.exe)?\s+-\w*c\s+['"]?/i, "");
-  const token = text.trim().split(/\s+/).find((part) => part && !part.includes("=")) || "";
-  const name = path.basename(token.replace(/['"`]/g, ""));
-  return /^[A-Za-z0-9._+-]{1,40}$/.test(name) ? `Running ${name}` : "Running a command";
-}
-
 // How a denied action is named in receipts: the agent's own description of a
 // command, or the file's name; never the raw command or full path.
 function deniedSummary(tool, input) {
   const value = input && typeof input === "object" ? input : {};
-  if (typeof value.description === "string" && value.description.trim()) return value.description;
-  if (tool === "Bash") return commandName(value.command);
+  if (typeof value.description === "string" && value.description.trim()) return cleanWords(value.description);
+  if (tool === "Bash") return live.commandName(value.command);
   const file = value.file_path || value.notebook_path;
-  if (typeof file === "string" && file) return `Editing ${path.basename(file)}`;
+  if (typeof file === "string" && file) return cleanWords(`Editing ${path.basename(file)}`);
   return "";
 }
 
+// "What it's doing now" for the chat's task card: one short line from the
+// agent's own stream (a step it named, a command's program, a file), never its
+// private reasoning. Saved at most every two seconds.
 function activityLine(value) {
-  const short = (text, limit = 160) => String(text || "").replace(/\s+/g, " ").trim().slice(0, limit);
+  const short = (text, limit = 160) => cleanWords(String(text || "")).replace(/\s+/g, " ").trim().slice(0, limit);
+  const sentence = (text) => short(cleanWords(text).split(/(?<=[.!?])\s/)[0]);
   const base = (file) => path.basename(String(file || ""));
   if (value?.type === "system" && value.subtype === "task_started") return short(value.description);
   // API errors the CLI streams as synthetic assistant messages are not a step.
@@ -1479,20 +1494,20 @@ function activityLine(value) {
     for (const block of [...value.message.content].reverse()) {
       if (block?.type === "tool_use") {
         const input = block.input || {};
-        if (block.name === "Bash") return short(input.description || commandName(input.command));
+        if (block.name === "Bash") return short(input.description || live.commandName(input.command));
         if (["Edit", "MultiEdit", "Write", "NotebookEdit"].includes(block.name)) return short(`Editing ${base(input.file_path || input.notebook_path)}`);
         if (block.name === "Read") return short(`Reading ${base(input.file_path)}`);
         if (["Grep", "Glob"].includes(block.name)) return "Searching the code";
         if (block.name === "Task" || block.name === "Agent") return short(input.description || "Working on a subtask");
         return short(`Using ${block.name}`);
       }
-      if (block?.type === "text" && block.text?.trim()) return short(block.text.split(/(?<=[.!?])\s/)[0]);
+      if (block?.type === "text" && block.text?.trim()) return sentence(block.text);
     }
   }
   const item = value?.item;
-  if (value?.type === "item.started" && item?.type === "command_execution") return commandName(item.command);
+  if (value?.type === "item.started" && item?.type === "command_execution") return live.commandName(item.command);
   if (value?.type === "item.started" && item?.type === "file_change") return "Editing files";
-  if (value?.type === "item.completed" && item?.type === "agent_message" && item.text?.trim()) return short(item.text.split(/(?<=[.!?])\s/)[0]);
+  if (value?.type === "item.completed" && item?.type === "agent_message" && item.text?.trim()) return sentence(item.text);
   return "";
 }
 
@@ -1570,8 +1585,8 @@ async function supervise(id) {
   } finally { if (held) queue.close(sessionsDirectory(), agent, held); }
 }
 
-const CLAUDE_RUN = { writePrivate, saveState, noteActivity, deniedSummary, failureReason, bindSession, delivered, withdraw, waitAgain, inLine, holdUntil, currentTurn,
-  stopAsked, waitElsewhere, othersInSession, findSessionFile: sessions.claudeTranscriptFile, sessionsDirectory, loadJob, BRIDGE_STOPPED, MAX_OUTPUT, BACKGROUND_WAIT, BACKGROUND_WAIT_NOTE_MS, FAILURE_HINTS };
+const CLAUDE_RUN = { readOutput, writePrivate, saveState, noteActivity, deniedSummary, failureReason, bindSession, delivered, withdraw, waitAgain, inLine, holdUntil, currentTurn,
+  stopAsked, waitElsewhere, othersInSession, findSessionFile: sessions.claudeTranscriptFile, live, sessionsDirectory, loadJob, BRIDGE_STOPPED, MAX_OUTPUT, BACKGROUND_WAIT, BACKGROUND_WAIT_NOTE_MS, FAILURE_HINTS };
 
 // Runs one job. `ended`: its process is gone and the Bridge wasn't stopped, so another may follow.
 function runJob(job) {
@@ -1691,4 +1706,4 @@ async function superviseExec({ directory, state, request }) {
 }
 
 module.exports = { startJob, getStatus, publicStatus, listJobs, cancelJob, respondJob, supervise, validateCwd, onDiskPath, failureReason, jobEvents, resumeContext, MAX_OUTPUT,
-  keepWaitingMessages, sendTurn, sessionStatus, readSession, stopSession, listSessions };
+  keepWaitingMessages, sendTurn, sessionStatus, readSession, stopSession, listSessions, liveSteps, jobStory };

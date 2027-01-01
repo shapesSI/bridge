@@ -71,8 +71,8 @@ const LIMIT = /usage limit|rate limit|spend(?:ing)? limit|hit your (?:[\w-]+ ){0
  * Bridge itself was stopped or the process may still live, so nothing follows.
  */
 async function runClaude(first, tools) {
-  const { writePrivate, saveState, noteActivity, deniedSummary, failureReason, bindSession, delivered, withdraw, waitAgain, inLine, holdUntil, currentTurn, sessionsDirectory,
-    stopAsked, waitElsewhere, othersInSession, findSessionFile, loadJob, BRIDGE_STOPPED, MAX_OUTPUT, BACKGROUND_WAIT, BACKGROUND_WAIT_NOTE_MS, FAILURE_HINTS } = tools;
+  const { readOutput, writePrivate, saveState, noteActivity, deniedSummary, failureReason, bindSession, delivered, withdraw, waitAgain, inLine, holdUntil, currentTurn, sessionsDirectory,
+    stopAsked, waitElsewhere, othersInSession, findSessionFile, live, loadJob, BRIDGE_STOPPED, MAX_OUTPUT, BACKGROUND_WAIT, BACKGROUND_WAIT_NOTE_MS, FAILURE_HINTS } = tools;
   const { request } = first;
   const inSession = Boolean(request.sessionScope);
   const sessionId = first.state.agentSessionId; // Messages wait under this id, whatever id the run reports.
@@ -80,7 +80,7 @@ async function runClaude(first, tools) {
   const jobs = [first]; // In the order Claude Code got them.
   let turn = [first]; // The jobs whose message the running turn answers.
   let tasks = new Map(); // What runs in the background: id -> { helper, job }.
-  let reported = []; // Jobs whose background work ended, until Claude Code goes on about it.
+  let reported = [], reportedAt = 0; // Jobs whose background work ended, until Claude Code goes on about it.
   let reportsMessages = false, turnsDone = 0;
   // Jobs that share an answer stay together: in the turn, while helpers work, and at the end.
   let holding = []; // Groups of jobs that have an answer, but wait for a helper or a command.
@@ -91,6 +91,10 @@ async function runClaude(first, tools) {
   let child, poll, deadline, shutdown, finishExit, stopped, bridgeStopped = false, backgroundWait, cutShort = [];
   // Only a run that asks its host keeps its input open, for approvals and for more messages.
   let inputClosed = !request.claudeHost, idleSince = null;
+  // What it does, step by step, for the person who watches.
+  const watched = live.watch(() => turn.at(-1) || openJobs()[0] || first);
+  if (inSession) watched.open(sessionsDirectory(), "claude", sessionId);
+  const steps = live.claudeSteps(watched.put, { cwd: request.cwd });
   let limitResetsAt = null, limited = 0, limitText, lastFinished = Date.now();
   let lineBuffer = "";
   const decoder = new StringDecoder("utf8");
@@ -111,10 +115,13 @@ async function runClaude(first, tools) {
   // Finished jobs with a command that isn't a server: its end is news.
   const unfinished = (sure) => jobs.filter((job) => job.begun && !job.open && !job.dropped
     && [...tasks.values()].some((task) => task.job === job && !task.helper && (sure ? task.server === false : !task.server)));
-  const free = () => between() && !openJobs().length && !unfinished(true).some((job) => Date.now() < (job.answeredAt || 0) + LONG_MS);
+  // A command that just ended is news Claude Code still has to tell.
+  const news = () => reported.length > 0 && Date.now() - reportedAt < REPORT_MS;
+  const free = () => between() && !openJobs().length && !news() && !unfinished(true).some((job) => Date.now() < (job.answeredAt || 0) + LONG_MS);
   // When the usage limit is over, if that is known and soon enough to wait for.
   const limitEnds = () => (limitResetsAt > Date.now() - 60000 && limitResetsAt - Date.now() < DAY_MS ? limitResetsAt + 60000 : null);
   const attempt = (work) => { try { work(); } catch { /* A full disk, say. The next look tries again. */ } };
+  const show = (step) => attempt(() => watched.put(step));
   const cancelAsked = (job) => fs.existsSync(path.join(job.directory, "cancel"));
   const send = (value) => { if (inputClosed) return; try { child.stdin.write(JSON.stringify(value) + "\n"); } catch {} };
   const closeInput = () => {
@@ -145,6 +152,7 @@ async function runClaude(first, tools) {
     const entry = pending.get(id);
     if (!entry) return null;
     pending.delete(id);
+    show({ id, state: entry.outcome || "stopped", ended_at: new Date().toISOString() });
     fs.rmSync(path.join(entry.job.directory, `${id}.request.json`), { force: true });
     fs.rmSync(path.join(entry.job.directory, `${id}.response.json`), { force: true });
     return entry.job;
@@ -174,6 +182,7 @@ async function runClaude(first, tools) {
     // Never approve what the chat can't show; the agent hears why.
     const refuse = () => {
       answer(value.request_id, { behavior: "deny", message: NOT_SHOWN });
+      attempt(() => steps.denied(ask.tool_use_id));
       addDenied(job, { tool: ask.tool_name, summary: deniedSummary(ask.tool_name, ask.input) });
     };
     let display;
@@ -182,14 +191,17 @@ async function runClaude(first, tools) {
       display = normalizeRequest(native);
     } catch { refuse(); save(job); return; }
     try {
-      pending.set(display.id, { native, display, requestId: value.request_id, job });
+      pending.set(display.id, { native, display, requestId: value.request_id, job, step: ask.tool_use_id });
       writePrivate(path.join(job.directory, `${display.id}.request.json`), JSON.stringify({ native, display }));
       persistPending(job);
+      show(live.askStep(job, display, ask.tool_use_id));
     } catch { pending.delete(display.id); refuse(); } // Unsaved means nobody can answer it: deny now rather than leave Claude Code waiting.
   }
   function answerHost(id, entry, response) {
     answer(entry.requestId, response.result);
+    entry.outcome = response.result?.behavior === "deny" ? "denied" : "done";
     if (response.result?.behavior === "deny") {
+      attempt(() => steps.denied(entry.step));
       addDenied(entry.job, { tool: entry.native.params.tool_name, summary: deniedSummary(entry.native.params.tool_name, entry.native.params.input), by: "person" });
     }
     clearHostRequest(id); // Removed from pending first, so a failed save never answers twice.
@@ -199,6 +211,7 @@ async function runClaude(first, tools) {
 
   // Claude Code took this message.
   function begin(job) {
+    show(live.messageStep(job));
     // Word about a helper that ended can still come, after this message: its jobs keep waiting for it.
     const waits = (settling?.held || []).filter((jobs) => jobs.some((item) => reported.includes(item)));
     if (settling) settling.groups = settling.groups.filter((jobs) => !waits.includes(jobs));
@@ -227,6 +240,7 @@ async function runClaude(first, tools) {
     if (!group && (group = holding.find((jobs) => !about || jobs.includes(about)))) holding = holding.filter((jobs) => jobs !== group);
     const job = about || openJobs()[0] || jobs.filter((item) => item.begun).at(-1);
     turn = group || (job ? [job] : []);
+    for (const { state } of turn) delete state.answered;
   }
 
   // A finished job is working again. Not for every turn: one that only takes
@@ -237,6 +251,7 @@ async function runClaude(first, tools) {
     Object.assign(job.state, { status: "running", resumed: (job.state.resumed || 0) + 1 });
     for (const key of ["finishedAt", "error", "errorType", "agentError", "exitCode", "signal", "leftRunning", "joinedJobId"]) delete job.state[key];
     save(job);
+    show({ id: `end:${job.id}`, kind: "end", job: job.id, state: "running" });
     if (inSession) currentTurn(job.state);
   }
 
@@ -245,10 +260,13 @@ async function runClaude(first, tools) {
     const left = commandsOf(job);
     Object.assign(job.state, detail, { status, pendingRequests: [], finishedAt: new Date().toISOString() });
     if (left && !stopped) job.state.leftRunning = left; else delete job.state.leftRunning;
+    delete job.state.answered;
     job.open = false;
     lastFinished = Date.now();
+    attempt(() => watched.ended(job, readOutput(job.directory, "result.txt")));
     if (job === first) clearTimeout(deadline);
     try { saveState(job.directory, job.state); unsaved.delete(job); } catch { unsaved.add(job); }
+    show(live.endStep(job));
     // A job that still waits is what the session is doing now.
     const waiting = !stopped && holding.flat().find((item) => item.open);
     if (waiting) currentTurn(waiting.state);
@@ -328,6 +346,7 @@ async function runClaude(first, tools) {
 
   function endTurn(value) {
     const members = turn.length ? turn : openJobs().slice(0, 1);
+    attempt(() => steps.over());
     turn = [];
     turnsDone++;
     interruptedAt = null;
@@ -341,7 +360,10 @@ async function runClaude(first, tools) {
       if (typeof value.session_id === "string") state.threadId = value.session_id;
       state.permissionDenials = Math.max(state.permissionDenials || 0, denials.length);
       // Named by the agent's own description, never the raw command or path: receipts can reach a group chat.
-      for (const denial of denials) addDenied(job, { tool: denial?.tool_name, summary: deniedSummary(denial?.tool_name, denial?.tool_input) });
+      for (const denial of denials) {
+        addDenied(job, { tool: denial?.tool_name, summary: deniedSummary(denial?.tool_name, denial?.tool_input) });
+        attempt(() => steps.denied(denial?.tool_use_id));
+      }
       if (succeeded && text) {
         Object.assign(job, { answered: true, answeredAt: Date.now(), failed: false });
         delete state.agentError; delete state.errorType;
@@ -378,6 +400,8 @@ async function runClaude(first, tools) {
     [probes, probeAfter] = [0, 0];
     if (!group.some(waits)) { settle(group); return; }
     holding.push(group);
+    // The answer is there, though something it started still runs.
+    for (const job of group) if (job.answered) job.state.answered = true;
     group.forEach(save);
     settle([]);
   }
@@ -410,7 +434,7 @@ async function runClaude(first, tools) {
       now.set(item.task_id, tasks.get(item.task_id)
         || { helper: HELPERS.has(item.task_type), job: turn[0] || openJobs()[0] || jobs.filter((job) => job.begun).at(-1) });
     }
-    for (const [id, { job }] of tasks) if (!now.has(id) && job && !job.dropped && !reported.includes(job)) reported.push(job);
+    for (const [id, { job }] of tasks) if (!now.has(id) && job && !job.dropped && !reported.includes(job)) { reported.push(job); reportedAt = Date.now(); }
     tasks = now;
     // A finished job still says how many of its commands run.
     for (const job of jobs) {
@@ -422,6 +446,8 @@ async function runClaude(first, tools) {
 
   function event(value) {
     if (stopped === "limited") return;
+    attempt(() => steps.event(value));
+    if (value.type === "stream_event") return;
     if (value.type === "control_request" && request.claudeHost) { hostRequest(value); return; }
     if (value.type === "control_cancel_request" && request.claudeHost) {
       for (const [id, entry] of [...pending]) if (entry.requestId === value.request_id) clearHostRequest(id);
@@ -628,6 +654,7 @@ async function runClaude(first, tools) {
       { cwd: request.cwd, env: agentEnvironment(), detached: true, cleanupReceipt: true, stdio: ["pipe", "pipe", "pipe"] });
     if (child.pid) { first.state.agentPid = child.pid; saveState(first.directory, first.state); }
     child.stdin.on("error", () => {}); // Early CLI exits can close stdin before the prompt is consumed.
+    show(live.messageStep(first));
     // The person's images go in the same first message as their task.
     const message = JSON.stringify({ ...agentImages.claudeUserMessage(request.prompt, request.images), uuid: first.uuid }) + "\n";
     if (request.claudeHost) child.stdin.write(message); // Stays open for approvals and further messages.
@@ -635,14 +662,16 @@ async function runClaude(first, tools) {
     else child.stdin.end(request.prompt);
     child.stdout.on("data", (chunk) => {
       lastOutput = Date.now();
-      capture("stdout", chunk);
       lineBuffer += decoder.write(chunk);
-      let newline;
+      let newline, log = "";
       while ((newline = lineBuffer.indexOf("\n")) !== -1) {
         const text = lineBuffer.slice(0, newline);
         lineBuffer = lineBuffer.slice(newline + 1);
+        // Each word on its way would push everything else out of the log.
+        if (!text.startsWith('{"type":"stream_event"')) log += `${text}\n`;
         line(text);
       }
+      if (log) capture("stdout", Buffer.from(log));
       if (lineBuffer.length > 1024 * 1024) lineBuffer = "";
     });
     child.stderr.on("data", (chunk) => capture("stderr", chunk));
@@ -655,7 +684,7 @@ async function runClaude(first, tools) {
     });
     const cleanup = shutdown ? await shutdown : null;
     lineBuffer += decoder.end();
-    if (lineBuffer) line(lineBuffer);
+    if (lineBuffer) { capture("stdout", Buffer.from(lineBuffer)); line(lineBuffer); }
     quiet();
     tasks = new Map();
     const groups = [...(settling?.groups || [turn.filter((job) => job.open)]), ...holding];
@@ -685,6 +714,7 @@ async function runClaude(first, tools) {
       save(job);
     }
     giveBack();
+    attempt(() => { steps.over({ everything: true }); watched.close(); });
     return outcome(cleanup?.processExited === false);
   } catch (error) {
     quiet();
@@ -695,6 +725,7 @@ async function runClaude(first, tools) {
         : "Claude Code stopped unexpectedly before reporting a result. Open Claude Code on this computer to check that it works, then retry." });
     }
     giveBack();
+    attempt(() => { steps.over({ everything: true }); watched.close(); });
     return outcome();
   }
 }

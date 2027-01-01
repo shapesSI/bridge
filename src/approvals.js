@@ -101,9 +101,30 @@ function claudeRequest(p) {
     tool: name, ...(name === "Bash" ? { command: detail } : {}), ...(typeof p.cwd === "string" ? { cwd: p.cwd } : {}) };
 }
 
+// Claude Code's own questions. It takes the answers by the question's text,
+// several options as one list.
+function claudeQuestions(questions) {
+  if (!Array.isArray(questions) || !questions.length || questions.length > 12) throw new Error("Unsupported questions.");
+  if (new Set(questions.map((question) => question?.question)).size !== questions.length) throw new Error("Unsupported questions.");
+  return questions.map((question, index) => {
+    const options = (Array.isArray(question.options) ? question.options : []).map((option) => ({ value: text(option.label, 500),
+      label: text(option.description && option.description !== option.label ? `${option.label} — ${option.description}` : option.label, 1000) }));
+    if (options.length > 30 || new Set(options.map((option) => option.value)).size !== options.length) throw new Error("Unsupported questions.");
+    const field = { id: `question-${index + 1}`, label: text(question.question, 1000), required: true };
+    if (options.length && question.multiSelect === true) return { ...field, type: "multiselect", options, min_items: 1 };
+    return { ...field, min_length: 1, max_length: 4000, ...(options.length ? { type: "select", options, allow_custom: true } : { type: "text" }) };
+  });
+}
+
 function normalizeRequest(request) {
   const p = request.params;
   if (!object(p)) throw new Error("Invalid native request.");
+  if (request.method === "claude/canUseTool" && p.tool_name === "AskUserQuestion") {
+    const result = { id: crypto.randomUUID(), kind: "input", title: "Claude Code has a question", message: "", fields: claudeQuestions(p.input?.questions),
+      choices: [{ id: "accept", label: "Continue" }, { id: "decline", label: "Skip" }, { id: "cancel", label: "Stop task" }] };
+    if (Buffer.byteLength(JSON.stringify(result)) > 16000) throw new Error("Approval request is too large.");
+    return result;
+  }
   if (request.method === "claude/canUseTool") {
     const shown = claudeRequest(p);
     const result = { id: crypto.randomUUID(), kind: "permission", title: shown.title, message: shown.message, fields: [],
@@ -179,7 +200,8 @@ function validateValue(field, property, value) {
     if (!Array.isArray(value) || value.length > 30 || new Set(value).size !== value.length
         || value.some((entry) => !field.options.some((option) => option.value === entry))
         || (property?.minItems != null && value.length < property.minItems)
-        || (property?.maxItems != null && value.length > property.maxItems)) throw new Error("Choose valid options.");
+        || (property?.maxItems != null && value.length > property.maxItems)
+        || (!property && value.length < (field.min_items || 0))) throw new Error("Choose valid options.");
   } else {
     text(value, 4000);
     if ((field.required && !property && !value.trim())
@@ -210,6 +232,10 @@ function nativeResponse(request, display, response) {
       validateValue(field, request.params.requestedSchema?.properties[field.id], values[field.id]);
     }
   } else if (Object.keys(values).length) throw new Error("Declining does not submit answers.");
+  if (request.method === "claude/canUseTool" && request.params.tool_name === "AskUserQuestion") return response.decision === "accept"
+    ? { behavior: "allow", updatedInput: { ...request.params.input, answers: Object.fromEntries(display.fields.map((field, index) =>
+      [request.params.input.questions[index].question, [values[field.id]].flat().join(", ")])) } }
+    : { behavior: "deny", message: "The person skipped these questions in the shapesSI chat. Go on with your best judgment." };
   // Approve once allows exactly the call Claude Code asked about, unchanged.
   if (request.method === "claude/canUseTool") return response.decision === "accept"
     ? { behavior: "allow", updatedInput: request.params.input }

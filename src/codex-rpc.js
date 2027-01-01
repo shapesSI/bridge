@@ -27,7 +27,7 @@ function normalizedItem(item) {
 function createSingleCodexRpcSession({ executable, cwd, sandbox = "read-only", onEvent = () => {},
   resumeThreadId, launchArgs, environment, model, modelProvider, usageBaseline, requiredAccountType,
   threadName, pickAvailableModel = false,
-  onServerRequest, onRequestResolved = () => {}, onDiagnostic = () => {}, onLifecycle = () => {},
+  onServerRequest, onRequestResolved = () => {}, onDiagnostic = () => {}, onLifecycle = () => {}, onLive = null,
   startupTimeoutMs = 30000, requestTimeoutMs = 30000, shutdownTimeoutMs = 1500,
   maxLineBytes = 1024 * 1024 } = {}) {
   if (typeof executable !== "string" || !executable || typeof cwd !== "string" || !cwd) throw new Error("Codex executable and cwd are required.");
@@ -186,6 +186,11 @@ function createSingleCodexRpcSession({ executable, cwd, sandbox = "read-only", o
     if (method === "item/started" || method === "item/completed") {
       if (!turnId || params.turnId === turnId) emitItem(method.replace("/", "."), params.item);
       return;
+    }
+    // Its words while it writes them, and its plan: for the person who watches.
+    if (onLive && (!turnId || params.turnId === turnId)) {
+      if (method === "item/agentMessage/delta") callback(onLive, { type: "item.text", item_id: params.itemId, text: params.delta });
+      if (method === "turn/plan/updated") callback(onLive, { type: "plan.updated", plan: params.plan });
     }
     if (method !== "turn/completed" || terminal) return;
     const turn = params.turn;

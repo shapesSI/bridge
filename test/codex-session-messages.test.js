@@ -87,6 +87,23 @@ test("a Codex that can't be steered answers a waiting message in the next turn o
   assert.deepEqual(f.log(), [{ "thread/start": true }, { turn: "build" }, { steer: "one", into: true }, { "thread/resume": true }, { turn: "one" }]);
 });
 
+test("who watches a Codex thread sees its messages, its answer and its end, each with its own job", async (t) => {
+  const f = fixture(t, true);
+  const first = await f.start();
+  await f.reaches(first.job_id, (status) => status.state === "running" && status.agent_session_id);
+  const second = await f.send("and the footer");
+  await f.reaches(second.job_id, (status) => status.joined_job_id === first.job_id);
+  f.finishTurns();
+  await f.finished(first.job_id); await f.finished(second.job_id);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const page = f.codex.liveSteps({ jobId: first.job_id });
+  assert.deepEqual([page.agent, page.state], ["codex", "idle"]);
+  assert.deepEqual(page.steps.map(({ kind, job, text, state }) => [kind, job, text, state]), [
+    ["message", first.job_id, "build", "done"], ["message", second.job_id, "and the footer", "done"],
+    ["text", second.job_id, "answer to build + and the footer", "done"], ["end", first.job_id, undefined, "done"], ["end", second.job_id, undefined, "done"]]);
+  assert.deepEqual(f.codex.jobStory(second.job_id), { said: [], steps: [], step_count: 0 });
+});
+
 test("Stop ends a Codex turn with the messages it took on", async (t) => {
   const f = fixture(t, true);
   const first = await f.start();
