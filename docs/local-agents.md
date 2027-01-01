@@ -315,6 +315,8 @@ and the approvals and questions it waits for. `/capabilities` advertises
   words while it runs and after it, the same ones as in `story` below. The ids are the
   same too, so a host can lay one over the other.
 - Personal Claude Code and Codex sessions alike. The built-in runtime has its own events.
+- Claude Code is told to change files with its editing tools, because a change made with a
+  shell command (`sed`, a heredoc) is only a command here: no lines added or removed.
 - Claude Code's own questions (`AskUserQuestion`) come as a form (`kind: "input"`) and
   are answered through `/agents/respond` like any other.
 

@@ -117,6 +117,7 @@ async function inspectCandidate(id, executable, cwd) {
     // Private too: whether write runs can ask the person through this Bridge
     // (`--permission-prompt-tool stdio`) and run in Claude Code's auto mode.
     ...(id === "claude" && help.output.includes("--include-partial-messages") ? { partialText: true } : {}),
+    ...(id === "claude" && help.output.includes("--append-system-prompt") ? { editNote: true } : {}),
     ...(id === "claude" && /"host"/.test(optionHelp(help.output, "--permission-prompts")) ? { hostPrompts: true } : {}),
     ...(id === "claude" && /"auto"/.test(optionHelp(help.output, "--permission-mode")) ? { autoMode: true } : {}),
     reason: authenticated ? "Installed and signed in. Provider availability is verified when a task runs."
@@ -190,7 +191,7 @@ async function inspectInstalls(id, cwd) {
     status: "not_installed", reason: `Install ${id === "claude" ? "Claude Code" : "Codex"} on this computer.` };
 }
 
-function publicAgent({ executable, transport, profile, nameFlag, partialText, hostPrompts, autoMode, ...agent }) { return agent; }
+function publicAgent({ executable, transport, profile, nameFlag, partialText, editNote, hostPrompts, autoMode, ...agent }) { return agent; }
 
 // The person's own Claude Code decides what needs asking: a defaultMode in
 // their settings (managed, user or project) wins. Without one, use auto mode,
@@ -293,6 +294,12 @@ async function verifyInteractiveCodex(selected, cwd) {
   }
 }
 
+// In auto mode Claude Code changes most files with a shell command, and then nobody who watches sees which lines
+// changed: only its editing tools say so.
+const EDIT_NOTE = "The person watches this work step by step. Change files with your Edit and Write tools, not with shell commands "
+  + "such as sed, a heredoc or a script: only then do they see which lines changed. For many files at once, or where those "
+  + "tools don't fit, a command is fine.";
+
 function argumentsFor(agent, request) {
   // Granting a chat this computer is the consent: write jobs run with full
   // access and no approval prompts; read-only jobs stay read-only.
@@ -308,7 +315,8 @@ function argumentsFor(agent, request) {
     const args = ["--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
       "--permission-prompts", "host", "--permission-prompt-tool", "stdio",
       // Its words while it writes them, for the person who watches (live-steps.js).
-      ...(request.partialText ? ["--include-partial-messages"] : [])];
+      ...(request.partialText ? ["--include-partial-messages"] : []),
+      ...(request.editNote ? ["--append-system-prompt", EDIT_NOTE] : [])];
     if (request.permissionMode) args.push("--permission-mode", request.permissionMode);
     if (request.forkFromSessionId) {
       args.push("--resume", request.forkFromSessionId, "--fork-session", "--session-id", request.agentSessionId);
@@ -335,6 +343,7 @@ function argumentsFor(agent, request) {
     args.push("--session-id", request.agentSessionId);
     if (request.nameFlag && request.title) args.push(`--name=${request.title}`);
   }
+  if (request.editNote && request.sandbox !== "read-only") args.push("--append-system-prompt", EDIT_NOTE);
   if (request.sandbox === "read-only") {
     // --tools restricts built-ins; it does not remove MCP services. Disable
     // those explicitly. This restricts agent tools, not user hooks or the OS.

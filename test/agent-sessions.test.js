@@ -92,6 +92,7 @@ test("a Claude Code session starts under its own id and later turns continue tha
   assert.deepEqual(first.args.slice(first.args.indexOf("--session-id"), first.args.indexOf("--session-id") + 2), ["--session-id", id]);
   assert.ok(first.args.includes("--name=Tod: starter todos -p"));
   assert.ok(!first.args.includes("--resume"));
+  assert.ok(!first.args.includes("--append-system-prompt"), "this version doesn't have it");
   assert.deepEqual(second.args.slice(second.args.indexOf("--resume"), second.args.indexOf("--resume") + 2), ["--resume", id]);
   assert.ok(!second.args.includes("--session-id") && !second.args.some((arg) => arg.startsWith("--name")));
   assert.equal(second.cwd, first.cwd);

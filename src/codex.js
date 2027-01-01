@@ -342,7 +342,7 @@ async function startJob({ promptFile, prompt: suppliedPrompt, input: suppliedInp
     selected = { ...runtime, id: "codex" };
   } else if (like) {
     // Another message for an agent that already runs this session.
-    selected = { id: like.agent, executable: like.executable, hostPrompts: like.claudeHost === true, nameFlag: like.nameFlag === true, partialText: like.partialText === true,
+    selected = { id: like.agent, executable: like.executable, hostPrompts: like.claudeHost === true, nameFlag: like.nameFlag === true, partialText: like.partialText === true, editNote: like.editNote === true,
       ...(like.personalProfile ? { transport: "bundled_personal", profile: like.personalProfile, version: bundledRuntime().version } : {}) };
   } else selected = preselected || await selectAgent(agent, cwd);
   agent = selected.id;
@@ -386,7 +386,8 @@ async function startJob({ promptFile, prompt: suppliedPrompt, input: suppliedInp
     ...(permissionMode ? { permissionMode } : {}),
     ...(sessionScope ? { sessionScope, title: sessionTitle, startedBy, agentSessionId, resumeSessionId, forkFromSessionId,
       ...(agent === "claude" && selected.nameFlag ? { nameFlag: true } : {}),
-      ...(agent === "claude" && selected.partialText ? { partialText: true } : {}) } : {}) }));
+      ...(agent === "claude" && selected.partialText ? { partialText: true } : {}),
+      ...(agent === "claude" && selected.editNote ? { editNote: true } : {}) } : {}) }));
   saveState(directory, state);
   if (requestKey) {
     let existing;

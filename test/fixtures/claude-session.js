@@ -30,7 +30,7 @@ if(a.includes('--help')){console.log(['Options:','  -p, --print                 
   '  --permission-prompts <target>         Who answers: "host" (the SDK host or','                                        --permission-prompt-tool) or "none"',
   '  --teammate-mode <mode>                (choices: "auto", "tmux")','  --tools <tools...>                    Tools','  --strict-mcp-config                   Strict',
   '  --mcp-config <configs...>             MCP','  --disallowedTools <tools...>          Deny','  --session-id <uuid>                   Session',
-  '  -r, --resume [value]                  Resume','  -n, --name <name>                     Name'].join('\\n'));process.exit(0);}
+  '  -r, --resume [value]                  Resume','  -n, --name <name>                     Name','  --append-system-prompt <prompt>       Add'].join('\\n'));process.exit(0);}
 const log=x=>fs.appendFileSync(env.FAKE_LOG,JSON.stringify(x)+'\\n');
 const id=a.includes('--resume')&&!a.includes('--fork-session')?a[a.indexOf('--resume')+1]:a[a.indexOf('--session-id')+1];
 log({start:process.pid,args:a,id});

@@ -8,6 +8,8 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const { fixture, reaches, finished, working, sleep, SCOPE } = require("./fixtures/claude-session");
 
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
 test("a message to a working session goes into the running turn at its next step", async (t) => {
   const f = fixture(t);
   const first = await f.start("work:900 build", { title: "The build" });
@@ -26,6 +28,22 @@ test("a message to a working session goes into the running turn at its next step
   assert.equal(f.processes().length, 1);
   const session = await f.codex.sessionStatus({ agentSessionId: first.agent_session_id, sessionScope: SCOPE });
   assert.deepEqual([session.turns, session.last_turn.job_id, session.waiting_messages], [2, second.job_id, 0]);
+});
+
+test("every turn of a session asks for changes with the editing tools, also a message that waited", async (t) => {
+  const f = fixture(t);
+  const first = await f.start("work:600 change the page");
+  await working(f, first.job_id);
+  await finished(f, (await f.send(first.agent_session_id, "and the title")).job_id);
+  const [{ start: pid }] = f.processes();
+  for (let i = 0; i < 200 && alive(pid); i++) await sleep(25);
+  await finished(f, (await f.send(first.agent_session_id, "one more")).job_id);
+  const runs = f.processes();
+  assert.equal(runs.length, 2);
+  for (const { args } of runs) assert.match(args[args.indexOf("--append-system-prompt") + 1], /Edit and Write tools/);
+  const read = await f.start("only look", { sandbox: "read-only" });
+  await finished(f, read.job_id);
+  assert.ok(!f.processes().at(-1).args.includes("--append-system-prompt"));
 });
 
 test("an answer ends the job while the server it started stays on, and the session takes the next message", async (t) => {
